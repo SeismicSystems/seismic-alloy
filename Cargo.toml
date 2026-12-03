@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.95"
 authors = ["Seismic Contributors"]
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/SeismicSystems/seismic-alloy"
@@ -72,7 +72,6 @@ alloy-rpc-client = { version = "=1.1.0", default-features = false }
 alloy-rpc-types = { version = "=1.1.0", default-features = false }
 alloy-serde = { version = "=1.1.0", default-features = false }
 alloy-signer = { version = "=1.1.0", default-features = false }
-alloy-signer-local = { version = "=1.1.0", default-features = false }
 alloy-contract = { version = "=1.1.0", default-features = false }
 alloy-transport = { version = "=1.1.0", default-features = false }
 alloy-genesis = { version = "=1.1.0", default-features = false }
@@ -150,11 +149,9 @@ proptest = "1.6"
 proptest-derive = "0.5"
 tokio = "1"
 rstest = "0.24.0"
-secp256k1 = { version = "0.30" }
 
 ## crypto
 c-kzg = { version = "2.1.1", default-features = false }
-k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 [patch.crates-io]
 # seismic-crypto

@@ -1,13 +1,13 @@
 //! A trait for networks that support seismic elements.
 use crate::{foundry::SeismicFoundry, reth::SeismicReth, wallet::SeismicWallet};
-use alloy_consensus::{EthereumTxEnvelope, SignableTransaction, Transaction};
+use alloy_consensus::{SignableTransaction, Transaction, TxEip4844, TypedTransaction};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, Bytes};
 use alloy_provider::fillers::RecommendedFillers;
 use alloy_rpc_types_eth::TransactionInput;
 use seismic_alloy_consensus::{
-    InputDecryptionElements, InputDecryptionElementsError, TxSeismicElements, TypedDataRequest,
-    SEISMIC_TX_TYPE_ID,
+    InputDecryptionElements, InputDecryptionElementsError, PqSignedTx, SeismicTxEnvelope,
+    TxSeismicElements, TypedDataRequest, SEISMIC_TX_TYPE_ID,
 };
 
 /// A trait for networks that support seismic elements.
@@ -66,7 +66,7 @@ impl SeismicNetwork for SeismicReth {
         req.set_seismic_elements(seismic_elements);
     }
     fn get_seismic_elements(req: &Self::TransactionRequest) -> Option<TxSeismicElements> {
-        req.seismic_elements
+        req.seismic_elements.clone()
     }
     fn get_request_input(req: &Self::TransactionRequest) -> Option<&Bytes> {
         req.inner.input.input()
@@ -130,19 +130,14 @@ impl SeismicNetwork for SeismicReth {
     fn extract_seismic_metadata(
         envelope: &Self::TxEnvelope,
     ) -> Option<seismic_alloy_consensus::TxSeismicMetadata> {
-        use alloy_consensus::transaction::SignableTransaction;
-        use alloy_primitives::Address;
         use seismic_alloy_consensus::{SeismicTxEnvelope, TxLegacyFields, TxSeismicMetadata};
 
         match envelope {
             SeismicTxEnvelope::Seismic(signed_tx) => {
                 let tx_seismic = signed_tx.tx();
-                let signature = signed_tx.signature();
 
                 // Recover sender from signature
-                let signature_hash = tx_seismic.signature_hash();
-                let recovered_pubkey = signature.recover_from_prehash(&signature_hash).ok()?;
-                let sender = Address::from_public_key(&recovered_pubkey);
+                let sender = signed_tx.recover_signer().ok()?;
 
                 Some(TxSeismicMetadata {
                     sender,
@@ -179,7 +174,7 @@ impl SeismicNetwork for SeismicFoundry {
         req.set_seismic_elements(seismic_elements);
     }
     fn get_seismic_elements(req: &Self::TransactionRequest) -> Option<TxSeismicElements> {
-        req.seismic_elements
+        req.seismic_elements.clone()
     }
     fn get_request_input(req: &Self::TransactionRequest) -> Option<&Bytes> {
         req.input()
@@ -205,10 +200,31 @@ impl SeismicNetwork for SeismicFoundry {
         tx: Self::UnsignedTx,
     ) -> Result<Self::TxEnvelope, alloy_signer::Error> {
         match tx {
-            Self::UnsignedTx::Ethereum(mut t) => {
-                let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
-                let signed = t.into_signed(sig);
-                Ok(Self::TxEnvelope::Ethereum(EthereumTxEnvelope::from(signed)))
+            Self::UnsignedTx::Ethereum(t) => {
+                let signed: SeismicTxEnvelope = match t {
+                    TypedTransaction::Legacy(mut t) => {
+                        let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
+                        t.into_signed(sig).into()
+                    }
+                    TypedTransaction::Eip2930(mut t) => {
+                        let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
+                        t.into_signed(sig).into()
+                    }
+                    TypedTransaction::Eip1559(mut t) => {
+                        let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
+                        t.into_signed(sig).into()
+                    }
+                    TypedTransaction::Eip4844(t) => {
+                        let mut t = TxEip4844::from(t);
+                        let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
+                        t.into_signed(sig).into()
+                    }
+                    TypedTransaction::Eip7702(mut t) => {
+                        let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
+                        t.into_signed(sig).into()
+                    }
+                };
+                Ok(signed.into())
             }
             Self::UnsignedTx::Unknown(_) => {
                 return Err(alloy_signer::Error::other("Cannot sign unknown transaction type"));
@@ -231,30 +247,10 @@ impl SeismicNetwork for SeismicFoundry {
         envelope: &Self::TxEnvelope,
     ) -> Option<seismic_alloy_consensus::TxSeismicMetadata> {
         use crate::foundry::envelope::SeismicFoundryTxEnvelope;
-        use alloy_consensus::transaction::SignableTransaction;
-        use alloy_primitives::Address;
-        use seismic_alloy_consensus::{TxLegacyFields, TxSeismicMetadata};
 
         match envelope {
-            SeismicFoundryTxEnvelope::Seismic(signed_tx) => {
-                let tx_seismic = signed_tx.tx();
-                let signature = signed_tx.signature();
-
-                // Recover sender from signature
-                let signature_hash = tx_seismic.signature_hash();
-                let recovered_pubkey = signature.recover_from_prehash(&signature_hash).ok()?;
-                let sender = Address::from_public_key(&recovered_pubkey);
-
-                Some(TxSeismicMetadata {
-                    sender,
-                    legacy_fields: TxLegacyFields {
-                        chain_id: tx_seismic.chain_id,
-                        nonce: tx_seismic.nonce,
-                        to: tx_seismic.to,
-                        value: tx_seismic.value,
-                    },
-                    seismic_elements: tx_seismic.seismic_elements.clone(),
-                })
+            SeismicFoundryTxEnvelope::Seismic(envelope) => {
+                SeismicReth::extract_seismic_metadata(envelope)
             }
             _ => None,
         }
@@ -263,8 +259,8 @@ impl SeismicNetwork for SeismicFoundry {
     fn to_typed_data_request(envelope: &Self::TxEnvelope) -> Option<TypedDataRequest> {
         use crate::foundry::envelope::SeismicFoundryTxEnvelope;
         match envelope {
-            SeismicFoundryTxEnvelope::Seismic(signed_tx) if signed_tx.tx().is_eip712() => {
-                Some(signed_tx.clone().into())
+            SeismicFoundryTxEnvelope::Seismic(envelope) => {
+                SeismicReth::to_typed_data_request(envelope)
             }
             _ => None,
         }

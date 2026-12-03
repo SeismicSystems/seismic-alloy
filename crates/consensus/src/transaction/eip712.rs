@@ -1,6 +1,6 @@
 //! EIP-712 typed data decoding
+use crate::PqSignature;
 use alloy_dyn_abi::TypedData;
-use alloy_primitives::Signature;
 
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 /// An EIP-712 typed data request with a signature
@@ -9,7 +9,7 @@ pub struct TypedDataRequest {
     /// The EIP-712 typed data
     pub data: TypedData,
     /// The signature
-    pub signature: Signature,
+    pub signature: PqSignature,
 }
 
 /// [EIP-712] decoding errors.

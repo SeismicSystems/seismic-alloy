@@ -27,4 +27,4 @@ pub use alloy_primitives::{Address, Bytes, FixedBytes, U256};
 pub use alloy_network::ReceiptResponse;
 
 // Signer
-pub use alloy_signer_local::PrivateKeySigner;
+pub use seismic_alloy_network::wallet::PqSigner;

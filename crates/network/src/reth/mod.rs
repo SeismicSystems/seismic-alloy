@@ -4,7 +4,7 @@ pub mod builder;
 pub use alloy_network::*;
 
 use crate::fillers::SeismicGasFiller;
-use alloy_consensus::{SignableTransaction, TxEnvelope, TxType, TypedTransaction};
+use alloy_consensus::TxType;
 use alloy_primitives::{Address, Bytes, ChainId, TxKind, U256};
 use alloy_provider::fillers::{
     BlobGasFiller, ChainIdFiller, JoinFill, NonceFiller, RecommendedFillers, SimpleNonceManager,
@@ -199,58 +199,5 @@ impl TransactionBuilder<SeismicReth> for SeismicTransactionRequest {
         wallet: &W,
     ) -> Result<<SeismicReth as Network>::TxEnvelope, TransactionBuilderError<SeismicReth>> {
         Ok(wallet.sign_request(self).await?)
-    }
-}
-
-impl NetworkWallet<SeismicReth> for EthereumWallet {
-    fn default_signer_address(&self) -> Address {
-        NetworkWallet::<Ethereum>::default_signer_address(self)
-    }
-
-    fn has_signer_for(&self, address: &Address) -> bool {
-        NetworkWallet::<Ethereum>::has_signer_for(self, address)
-    }
-
-    fn signer_addresses(&self) -> impl Iterator<Item = Address> {
-        NetworkWallet::<Ethereum>::signer_addresses(self)
-    }
-
-    async fn sign_transaction_from(
-        &self,
-        sender: Address,
-        tx: SeismicTypedTransaction,
-    ) -> alloy_signer::Result<SeismicTxEnvelope> {
-        if let SeismicTypedTransaction::Seismic(mut tx) = tx {
-            let signature = self
-                .signer_by_address(sender)
-                .ok_or_else(|| {
-                    alloy_signer::Error::other(format!("Missing signing credential for {}", sender))
-                })?
-                .sign_transaction(&mut tx)
-                .await?;
-
-            Ok(tx.into_signed(signature).into())
-        } else {
-            let tx = match tx {
-                SeismicTypedTransaction::Legacy(tx) => TypedTransaction::Legacy(tx),
-                SeismicTypedTransaction::Eip2930(tx) => TypedTransaction::Eip2930(tx),
-                SeismicTypedTransaction::Eip1559(tx) => TypedTransaction::Eip1559(tx),
-                SeismicTypedTransaction::Eip4844(tx) => TypedTransaction::Eip4844(tx.into()),
-                SeismicTypedTransaction::Eip7702(tx) => TypedTransaction::Eip7702(tx),
-                SeismicTypedTransaction::Seismic(_tx) => unreachable!(),
-            };
-
-            let tx = NetworkWallet::<Ethereum>::sign_transaction_from(self, sender, tx).await?;
-
-            Ok(match tx {
-                TxEnvelope::Eip1559(tx) => SeismicTxEnvelope::Eip1559(tx),
-                TxEnvelope::Eip2930(tx) => SeismicTxEnvelope::Eip2930(tx),
-                TxEnvelope::Eip4844(tx) => {
-                    SeismicTxEnvelope::Eip4844(tx.map(|inner_tx| inner_tx.into()))
-                }
-                TxEnvelope::Eip7702(tx) => SeismicTxEnvelope::Eip7702(tx),
-                TxEnvelope::Legacy(tx) => SeismicTxEnvelope::Legacy(tx),
-            })
-        }
     }
 }
