@@ -153,6 +153,10 @@ where
 
             if let Some(limit) = tx.gas_limit() {
                 Ok((Some(GasFillable::Legacy { gas_limit: limit, gas_price }), None))
+            } else if !seismic_tx.is_seismic() {
+                // Nodes accept a signed simulation only for seismic transactions.
+                let gas_limit = provider.estimate_gas(tx.clone()).await?;
+                Ok((Some(GasFillable::Legacy { gas_limit, gas_price }), None))
             } else {
                 // Defer estimation to fill() where we sign the tx before sending.
                 let rpc_url = self.rpc_url.as_ref().ok_or_else(|| {
