@@ -26,8 +26,11 @@ alloy-node-bindings.workspace = true
 alloy-primitives.workspace = true
 alloy-provider.workspace = true
 alloy-rpc-types-eth.workspace = true
-alloy-signer-local.workspace = true
 alloy-sol-types.workspace = true
+
+# pq_address example: mnemonic handling only
+coins-bip32 = "0.12"
+coins-bip39 = { version = "0.12", features = ["english"] }
 
 tokio = { workspace = true, features = ["full"] }
 futures-util.workspace = true

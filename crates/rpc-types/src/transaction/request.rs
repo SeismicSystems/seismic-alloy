@@ -1,18 +1,18 @@
 use alloc::vec::Vec;
 use alloy_consensus::{
     transaction::{RlpEcdsaDecodableTx, RlpEcdsaEncodableTx},
-    EthereumTxEnvelope, SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip4844,
-    TxEip4844Variant, TxEip7702, TxLegacy, TypedTransaction,
+    EthereumTxEnvelope, TxEip1559, TxEip2930, TxEip4844, TxEip4844Variant, TxEip7702, TxLegacy,
+    TypedTransaction,
 };
 use alloy_eips::{eip7702::SignedAuthorization, Typed2718};
 use alloy_network_primitives::{TransactionBuilder4844, TransactionBuilder7702};
-use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
+use alloy_primitives::{Address, Bytes, TxKind, U256};
 use alloy_rpc_types_eth::{AccessList, TransactionInput, TransactionRequest};
 use alloy_serde::WithOtherFields;
 use seismic_alloy_consensus::{
     Decodable712, Eip712Result, GasPayment, InputDecryptionElements, InputDecryptionElementsError,
-    SeismicTxEnvelope, SeismicTxType, SeismicTypedTransaction, TxSeismic, TxSeismicElements,
-    TxSeismicMetadata, TypedDataRequest, SEISMIC_TX_TYPE_ID,
+    PqSignable, PqSigned, PqSignedTx, SeismicTxEnvelope, SeismicTxType, SeismicTypedTransaction,
+    TxSeismic, TxSeismicElements, TxSeismicMetadata, TypedDataRequest, SEISMIC_TX_TYPE_ID,
 };
 
 /// Builder for [`SeismicTypedTransaction`].
@@ -214,6 +214,15 @@ impl SeismicTransactionRequest {
     /// Builds [`SeismicTypedTransaction`] from this builder. See
     /// [`TransactionRequest::build_typed_tx`] for more info.
     pub fn build_typed_tx(self) -> Result<SeismicTypedTransaction, Self> {
+        if !self.supported_for_signing() {
+            return Err(self);
+        }
+        self.build_simulation_tx()
+    }
+
+    /// Construct the unsigned execution object for RPC simulations, which can represent
+    /// legacy fee fields independently of the chain's signed-envelope admission rules.
+    pub fn build_simulation_tx(self) -> Result<SeismicTypedTransaction, Self> {
         if self.validate_seismic_consistency().is_err() {
             return Err(self);
         }
@@ -251,7 +260,7 @@ impl SeismicTransactionRequest {
 
     fn decrypt_to_tx_request(
         &self,
-        secret_key: &seismic_crypto::secp256k1::SecretKey,
+        secret_key: &seismic_crypto::pq::TxDecapsulationKey,
     ) -> Result<TransactionRequest, InputDecryptionElementsError> {
         if self.seismic_elements.is_some() {
             let sender = match self.from {
@@ -278,7 +287,7 @@ impl SeismicTransactionRequest {
     /// Decrypts the seismic elements and returns a [`TransactionRequest`].
     pub fn to_transaction_request(
         &self,
-        secret_key: &seismic_crypto::secp256k1::SecretKey,
+        secret_key: &seismic_crypto::pq::TxDecapsulationKey,
     ) -> Result<TransactionRequest, InputDecryptionElementsError> {
         match self.transaction_type {
             Some(SEISMIC_TX_TYPE_ID) => {
@@ -325,10 +334,22 @@ impl SeismicTransactionRequest {
         self.inner.preferred_type().into()
     }
 
+    fn supported_for_signing(&self) -> bool {
+        matches!(
+            self.preferred_type(),
+            SeismicTxType::Eip2930 | SeismicTxType::Eip1559 | SeismicTxType::Seismic
+        ) && self.inner.transaction_type.is_none_or(|ty| matches!(ty, 1 | 2 | TxSeismic::TX_TYPE)) &&
+            self.inner.authorization_list.as_ref().is_none_or(Vec::is_empty) &&
+            self.seismic_elements.as_ref().is_none_or(|e| {
+                e.encapsulated_key.len() == TxSeismicElements::ENCAPSULATED_KEY_LEN
+            })
+    }
+
     /// Return the tx type this request can be built as. Computed by checking
     /// the preferred type, and then checking for completeness.
     pub fn buildable_type(&self) -> Option<SeismicTxType> {
         self.validate_seismic_consistency().ok()?;
+        self.supported_for_signing().then_some(())?;
         let pref = self.preferred_type();
         match pref {
             SeismicTxType::Seismic => self.complete_seismic().ok(),
@@ -351,6 +372,12 @@ impl SeismicTransactionRequest {
     /// - Err((type, missing)) if some keys are missing to build the preferred type.
     pub fn missing_keys(&self) -> Result<SeismicTxType, (SeismicTxType, Vec<&'static str>)> {
         let pref = self.preferred_type();
+        if !self.supported_for_signing() {
+            return Err((
+                pref,
+                alloc::vec!["supported PQ transaction type and empty authorization list"],
+            ));
+        }
         if self.validate_seismic_consistency().is_err() {
             return Err((pref, alloc::vec!["valid gas_payment/transaction type"]));
         }
@@ -469,15 +496,12 @@ impl From<TxSeismic> for SeismicTransactionRequest {
     }
 }
 
-impl<T> From<Signed<T, Signature>> for SeismicTransactionRequest
+impl<T> From<PqSigned<T>> for SeismicTransactionRequest
 where
-    T: SignableTransaction<Signature> + Into<SeismicTransactionRequest>,
+    T: PqSignable + Into<SeismicTransactionRequest>,
 {
-    fn from(value: Signed<T, Signature>) -> Self {
-        #[cfg(feature = "k256")]
+    fn from(value: PqSigned<T>) -> Self {
         let from = value.recover_signer().ok();
-        #[cfg(not(feature = "k256"))]
-        let from = None;
 
         let mut inner: SeismicTransactionRequest = value.strip_signature().into();
         inner.inner.from = from;
@@ -493,7 +517,7 @@ where
         + Clone
         + serde::de::DeserializeOwned
         + serde::Serialize
-        + SignableTransaction<Signature>,
+        + PqSignable,
 {
     fn from(tx: SeismicTypedTransaction<Eip4844>) -> Self {
         match tx {
@@ -518,7 +542,7 @@ where
         + Clone
         + serde::de::DeserializeOwned
         + serde::Serialize
-        + SignableTransaction<Signature>
+        + PqSignable
         + Into<SeismicTransactionRequest>,
 {
     fn from(value: SeismicTxEnvelope<Eip4844>) -> Self {
@@ -530,6 +554,33 @@ where
             SeismicTxEnvelope::Eip7702(tx) => tx.into(),
             SeismicTxEnvelope::Seismic(tx) => tx.into(),
         }
+    }
+}
+
+impl<Eip4844> From<alloy_consensus::transaction::Recovered<SeismicTxEnvelope<Eip4844>>>
+    for SeismicTransactionRequest
+where
+    Eip4844: RlpEcdsaEncodableTx
+        + RlpEcdsaDecodableTx
+        + Clone
+        + serde::de::DeserializeOwned
+        + serde::Serialize
+        + PqSignable
+        + Into<SeismicTransactionRequest>,
+{
+    /// Convert an already-verified recovered envelope without re-running PQ signature verification.
+    fn from(value: alloy_consensus::transaction::Recovered<SeismicTxEnvelope<Eip4844>>) -> Self {
+        let (envelope, signer) = value.into_parts();
+        let mut req: Self = match envelope {
+            SeismicTxEnvelope::Legacy(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip1559(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip2930(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip4844(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip7702(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Seismic(tx) => tx.strip_signature().into(),
+        };
+        req.inner.from = Some(signer);
+        req
     }
 }
 
@@ -591,17 +642,13 @@ impl TransactionBuilder7702 for SeismicTransactionRequest {
 
 impl Decodable712 for SeismicTransactionRequest {
     fn decode_712(typed_data: &TypedDataRequest) -> Eip712Result<Self> {
-        let tx = TxSeismic::eip712_decode(&typed_data.data)?;
-        let signed_tx = tx.into_signed(typed_data.signature);
-
-        // Note: into will not recover the signer address unless the k256 feature is enabled
-        Ok(signed_tx.into())
+        Ok(typed_data.decode_tx()?.into())
     }
 }
 
 impl InputDecryptionElements for SeismicTransactionRequest {
     fn get_decryption_elements(&self) -> Result<TxSeismicElements, InputDecryptionElementsError> {
-        self.seismic_elements.ok_or(InputDecryptionElementsError::NoElements)
+        self.seismic_elements.clone().ok_or(InputDecryptionElementsError::NoElements)
     }
 
     fn get_input(&self) -> Result<Bytes, InputDecryptionElementsError> {
@@ -633,6 +680,7 @@ impl InputDecryptionElements for SeismicTransactionRequest {
             },
             seismic_elements: self
                 .seismic_elements
+                .clone()
                 .ok_or(InputDecryptionElementsError::NoElements)?,
         })
     }
@@ -781,7 +829,7 @@ mod tests {
             ..Default::default()
         }
         .into();
-        standard.build_typed_tx().unwrap();
+        assert!(standard.build_typed_tx().is_err());
     }
 
     #[test]
@@ -823,8 +871,35 @@ mod tests {
             .seismic();
         req.inner.chain_id = Some(1);
 
-        let sk = seismic_crypto::well_known_tx_io_keypair().secret_key();
-        let result = req.to_transaction_request(&sk);
+        let keypair = seismic_crypto::pq::TxIoKeypair::well_known();
+        let result = req.to_transaction_request(keypair.secret_key());
         assert!(result.is_err(), "to_transaction_request should return Err when input is missing");
+    }
+
+    #[test]
+    fn from_recovered_envelope_preserves_signer_without_reverifying() {
+        let signer = Address::repeat_byte(0x42);
+        let tx = TxSeismic {
+            chain_id: 5124,
+            nonce: 7,
+            gas_price: 10,
+            gas_limit: 200_000,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            input: Bytes::from_static(b"\xde\xad\xbe\xef"),
+            seismic_elements: TxSeismicElements { signed_read: true, ..Default::default() },
+            ..Default::default()
+        };
+        // A dummy invalid signature proves conversion trusts the Recovered wrapper rather than
+        // re-verifying ML-DSA (which would fail and clear `from`).
+        let envelope: SeismicTxEnvelope = alloy_consensus::SignableTransaction::into_signed(
+            tx,
+            seismic_alloy_consensus::PqSignature::default(),
+        )
+        .into();
+        let recovered = alloy_consensus::transaction::Recovered::new_unchecked(envelope, signer);
+        let req: SeismicTransactionRequest = recovered.into();
+        assert_eq!(req.inner.from, Some(signer));
+        assert_eq!(req.inner.nonce, Some(7));
+        assert!(req.seismic_elements.as_ref().is_some_and(|e| e.signed_read));
     }
 }
