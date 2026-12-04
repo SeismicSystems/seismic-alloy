@@ -558,6 +558,33 @@ where
     }
 }
 
+impl<Eip4844> From<alloy_consensus::transaction::Recovered<SeismicTxEnvelope<Eip4844>>>
+    for SeismicTransactionRequest
+where
+    Eip4844: RlpEcdsaEncodableTx
+        + RlpEcdsaDecodableTx
+        + Clone
+        + serde::de::DeserializeOwned
+        + serde::Serialize
+        + SignableTransaction<Signature>
+        + Into<SeismicTransactionRequest>,
+{
+    /// Convert an already-verified recovered envelope without re-running signature verification.
+    fn from(value: alloy_consensus::transaction::Recovered<SeismicTxEnvelope<Eip4844>>) -> Self {
+        let (envelope, signer) = value.into_parts();
+        let mut req: Self = match envelope {
+            SeismicTxEnvelope::Legacy(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip1559(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip2930(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip4844(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip7702(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Seismic(tx) => tx.strip_signature().into(),
+        };
+        req.inner.from = Some(signer);
+        req
+    }
+}
+
 impl<T: Into<SeismicTransactionRequest>> From<EthereumTxEnvelope<T>> for SeismicTransactionRequest {
     fn from(value: EthereumTxEnvelope<T>) -> Self {
         value.into()
@@ -848,5 +875,32 @@ mod tests {
         let keypair = seismic_crypto::pq::TxIoKeypair::well_known();
         let result = req.to_transaction_request(keypair.secret_key());
         assert!(result.is_err(), "to_transaction_request should return Err when input is missing");
+    }
+
+    #[test]
+    fn from_recovered_envelope_preserves_signer_without_reverifying() {
+        let signer = Address::repeat_byte(0x42);
+        let tx = TxSeismic {
+            chain_id: 5124,
+            nonce: 7,
+            gas_price: 10,
+            gas_limit: 200_000,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            input: Bytes::from_static(b"\xde\xad\xbe\xef"),
+            seismic_elements: TxSeismicElements { signed_read: true, ..Default::default() },
+            ..Default::default()
+        };
+        // Both dummy invalid ML-DSA-65 and dummy invalid ECDSA signatures prove conversion trusts
+        // the Recovered wrapper rather than re-verifying (which would fail and clear `from`).
+        for sig in [SeismicSignature::dummy_ml_dsa65(), SeismicSignature::dummy_ecdsa()] {
+            let envelope: SeismicTxEnvelope =
+                SignableTransaction::<SeismicSignature>::into_signed(tx.clone(), sig).into();
+            let recovered =
+                alloy_consensus::transaction::Recovered::new_unchecked(envelope, signer);
+            let req: SeismicTransactionRequest = recovered.into();
+            assert_eq!(req.inner.from, Some(signer));
+            assert_eq!(req.inner.nonce, Some(7));
+            assert!(req.seismic_elements.as_ref().is_some_and(|e| e.signed_read));
+        }
     }
 }
