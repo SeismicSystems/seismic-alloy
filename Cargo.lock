@@ -4015,6 +4015,7 @@ dependencies = [
 [[package]]
 name = "revm"
 version = "29.0.0"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "revm-bytecode",
  "revm-context",
@@ -4032,6 +4033,7 @@ dependencies = [
 [[package]]
 name = "revm-bytecode"
 version = "6.2.2"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "bitvec",
  "phf",
@@ -4042,6 +4044,7 @@ dependencies = [
 [[package]]
 name = "revm-context"
 version = "9.0.2"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "bitvec",
  "cfg-if",
@@ -4057,6 +4060,7 @@ dependencies = [
 [[package]]
 name = "revm-context-interface"
 version = "10.1.0"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "alloy-eip2930",
  "alloy-eip7702",
@@ -4071,6 +4075,7 @@ dependencies = [
 [[package]]
 name = "revm-database"
 version = "7.0.5"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "alloy-eips",
  "revm-bytecode",
@@ -4083,6 +4088,7 @@ dependencies = [
 [[package]]
 name = "revm-database-interface"
 version = "7.0.5"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "auto_impl",
  "either",
@@ -4094,6 +4100,7 @@ dependencies = [
 [[package]]
 name = "revm-handler"
 version = "10.0.0"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "auto_impl",
  "derive-where",
@@ -4111,6 +4118,7 @@ dependencies = [
 [[package]]
 name = "revm-inspector"
 version = "10.0.0"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "auto_impl",
  "either",
@@ -4127,6 +4135,7 @@ dependencies = [
 [[package]]
 name = "revm-interpreter"
 version = "25.0.2"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "revm-bytecode",
  "revm-context-interface",
@@ -4138,6 +4147,7 @@ dependencies = [
 [[package]]
 name = "revm-precompile"
 version = "27.0.0"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "ark-bls12-381",
  "ark-bn254",
@@ -4161,6 +4171,7 @@ dependencies = [
 [[package]]
 name = "revm-primitives"
 version = "20.2.1"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "alloy-primitives",
  "num_enum",
@@ -4171,6 +4182,7 @@ dependencies = [
 [[package]]
 name = "revm-state"
 version = "7.0.5"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "bitflags 2.13.1",
  "revm-bytecode",
@@ -4664,6 +4676,7 @@ dependencies = [
 [[package]]
 name = "seismic-crypto"
 version = "0.1.0"
+source = "git+https://github.com/SeismicSystems/enclave.git?rev=032bedde924a103847174546e4b49707f43ab107#032bedde924a103847174546e4b49707f43ab107"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4724,6 +4737,7 @@ dependencies = [
 [[package]]
 name = "seismic-revm"
 version = "1.0.0"
+source = "git+https://github.com/SeismicSystems/seismic-revm.git?rev=e0a7fa0244cd609dd25ca5bb2910b8aa8485b363#e0a7fa0244cd609dd25ca5bb2910b8aa8485b363"
 dependencies = [
  "auto_impl",
  "hkdf",
@@ -6168,23 +6182,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "alloy-evm"
-version = "0.20.1"
-
-[[patch.unused]]
-name = "alloy-op-evm"
-version = "0.20.1"
-
-[[patch.unused]]
-name = "alloy-seismic-evm"
-version = "0.20.1"
-
-[[patch.unused]]
-name = "op-revm"
-version = "10.0.0"
-
-[[patch.unused]]
-name = "seismic-custodian-ipc"
-version = "0.1.0"
