@@ -1,18 +1,18 @@
 use alloc::vec::Vec;
 use alloy_consensus::{
     transaction::{RlpEcdsaDecodableTx, RlpEcdsaEncodableTx},
-    EthereumTxEnvelope, SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip4844,
-    TxEip4844Variant, TxEip7702, TxLegacy, TypedTransaction,
+    EthereumTxEnvelope, TxEip1559, TxEip2930, TxEip4844, TxEip4844Variant, TxEip7702, TxLegacy,
+    TypedTransaction,
 };
 use alloy_eips::{eip7702::SignedAuthorization, Typed2718};
 use alloy_network_primitives::{TransactionBuilder4844, TransactionBuilder7702};
-use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
+use alloy_primitives::{Address, Bytes, TxKind, U256};
 use alloy_rpc_types_eth::{AccessList, TransactionInput, TransactionRequest};
 use alloy_serde::WithOtherFields;
 use seismic_alloy_consensus::{
     Decodable712, Eip712Result, GasPayment, InputDecryptionElements, InputDecryptionElementsError,
-    SeismicTxEnvelope, SeismicTxType, SeismicTypedTransaction, TxSeismic, TxSeismicElements,
-    TxSeismicMetadata, TypedDataRequest, SEISMIC_TX_TYPE_ID,
+    PqSignable, PqSigned, PqSignedTx, SeismicTxEnvelope, SeismicTxType, SeismicTypedTransaction,
+    TxSeismic, TxSeismicElements, TxSeismicMetadata, TypedDataRequest, SEISMIC_TX_TYPE_ID,
 };
 
 /// Builder for [`SeismicTypedTransaction`].
@@ -375,7 +375,7 @@ impl SeismicTransactionRequest {
         if !self.supported_for_signing() {
             return Err((
                 pref,
-                alloc::vec!["supported transaction type and empty authorization list"],
+                alloc::vec!["supported PQ transaction type and empty authorization list"],
             ));
         }
         if self.validate_seismic_consistency().is_err() {
@@ -496,15 +496,12 @@ impl From<TxSeismic> for SeismicTransactionRequest {
     }
 }
 
-impl<T> From<Signed<T, Signature>> for SeismicTransactionRequest
+impl<T> From<PqSigned<T>> for SeismicTransactionRequest
 where
-    T: SignableTransaction<Signature> + Into<SeismicTransactionRequest>,
+    T: PqSignable + Into<SeismicTransactionRequest>,
 {
-    fn from(value: Signed<T, Signature>) -> Self {
-        #[cfg(feature = "k256")]
+    fn from(value: PqSigned<T>) -> Self {
         let from = value.recover_signer().ok();
-        #[cfg(not(feature = "k256"))]
-        let from = None;
 
         let mut inner: SeismicTransactionRequest = value.strip_signature().into();
         inner.inner.from = from;
@@ -520,7 +517,7 @@ where
         + Clone
         + serde::de::DeserializeOwned
         + serde::Serialize
-        + SignableTransaction<Signature>,
+        + PqSignable,
 {
     fn from(tx: SeismicTypedTransaction<Eip4844>) -> Self {
         match tx {
@@ -545,7 +542,7 @@ where
         + Clone
         + serde::de::DeserializeOwned
         + serde::Serialize
-        + SignableTransaction<Signature>
+        + PqSignable
         + Into<SeismicTransactionRequest>,
 {
     fn from(value: SeismicTxEnvelope<Eip4844>) -> Self {
@@ -618,11 +615,7 @@ impl TransactionBuilder7702 for SeismicTransactionRequest {
 
 impl Decodable712 for SeismicTransactionRequest {
     fn decode_712(typed_data: &TypedDataRequest) -> Eip712Result<Self> {
-        let tx = TxSeismic::eip712_decode(&typed_data.data)?;
-        let signed_tx = tx.into_signed(typed_data.signature);
-
-        // Note: into will not recover the signer address unless the k256 feature is enabled
-        Ok(signed_tx.into())
+        Ok(typed_data.decode_tx()?.into())
     }
 }
 

@@ -32,9 +32,6 @@ alloy-eip2930.workspace = true
 alloy-eip7702.workspace = true
 alloy-tx-macros.workspace = true
 
-# k256
-k256 = { workspace = true, features = ["ecdsa"]}
-
 # kzg
 c-kzg = { workspace = true, features = ["serde"], optional = true }
 
@@ -67,6 +64,7 @@ serde_json.workspace = true
 alloy-signer.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 arbitrary = { workspace = true, features = ["derive"]}
+alloy-consensus = { workspace = true, features = ["arbitrary"] }
 alloy-primitives = { workspace = true, features = ["rlp", "arbitrary", "seismic"] }
 alloy-dyn-abi = { workspace = true, features = ["eip712", "arbitrary", "seismic"] }
 

@@ -2,8 +2,56 @@
 use crate::seismic_network::SeismicNetwork;
 use alloy_consensus::SignableTransaction;
 use alloy_network::{NetworkWallet, TxSigner};
-use alloy_primitives::{map::AddressHashMap, Address, Signature};
+use alloy_primitives::{map::AddressHashMap, Address, B256};
+use seismic_alloy_consensus::{address_from_public_key, PqSignature};
+use seismic_crypto::pq::{SignatureScheme, TxSignatureScheme, TxSigningKey};
 use std::sync::Arc;
+
+/// A signer holding a transaction signing key in memory.
+#[derive(Clone)]
+pub struct PqSigner {
+    signing_key: TxSigningKey,
+    address: Address,
+}
+
+impl PqSigner {
+    /// Derive the signer from a 32-byte seed. Same seed, same signer.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let signing_key = TxSignatureScheme::signing_key_from_seed(seed);
+        let address = address_from_public_key(&TxSignatureScheme::public_key(&signing_key));
+        Self { signing_key, address }
+    }
+
+    /// The address of this signer's public key.
+    pub const fn address(&self) -> Address {
+        self.address
+    }
+
+    /// Signs `hash` with this signer's key.
+    pub fn sign_hash(&self, hash: &B256) -> PqSignature {
+        PqSignature::sign(&self.signing_key, hash)
+    }
+}
+
+impl std::fmt::Debug for PqSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqSigner").field("address", &self.address).finish()
+    }
+}
+
+#[async_trait::async_trait]
+impl TxSigner<PqSignature> for PqSigner {
+    fn address(&self) -> Address {
+        self.address
+    }
+
+    async fn sign_transaction(
+        &self,
+        tx: &mut dyn SignableTransaction<PqSignature>,
+    ) -> alloy_signer::Result<PqSignature> {
+        Ok(self.sign_hash(&tx.signature_hash()))
+    }
+}
 
 /// A wallet capable of signing any transaction for the Seismic network.
 #[derive(Clone)]
@@ -12,7 +60,7 @@ where
     N::UnsignedTx: Send + Sync,
 {
     default: Address,
-    signers: AddressHashMap<Arc<dyn TxSigner<Signature> + Send + Sync>>,
+    signers: AddressHashMap<Arc<dyn TxSigner<PqSignature> + Send + Sync>>,
     _network: std::marker::PhantomData<N>,
 }
 
@@ -44,7 +92,7 @@ where
 impl<N: SeismicNetwork, S> From<S> for SeismicWallet<N>
 where
     N::UnsignedTx: Send + Sync,
-    S: TxSigner<Signature> + Send + Sync + 'static,
+    S: TxSigner<PqSignature> + Send + Sync + 'static,
 {
     fn from(signer: S) -> Self {
         Self::new(signer)
@@ -58,7 +106,7 @@ where
     /// Create a new signer with the given signer as the default signer.
     pub fn new<S>(signer: S) -> Self
     where
-        S: TxSigner<Signature> + Send + Sync + 'static,
+        S: TxSigner<PqSignature> + Send + Sync + 'static,
     {
         let mut this = Self::default();
         this.register_default_signer(signer);
@@ -72,7 +120,7 @@ where
     /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
     pub fn register_signer<S>(&mut self, signer: S)
     where
-        S: TxSigner<Signature> + Send + Sync + 'static,
+        S: TxSigner<PqSignature> + Send + Sync + 'static,
     {
         self.signers.insert(signer.address(), Arc::new(signer));
     }
@@ -85,7 +133,7 @@ where
     /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
     pub fn register_default_signer<S>(&mut self, signer: S)
     where
-        S: TxSigner<Signature> + Send + Sync + 'static,
+        S: TxSigner<PqSignature> + Send + Sync + 'static,
     {
         self.default = signer.address();
         self.register_signer(signer);
@@ -114,7 +162,7 @@ where
     }
 
     /// Get the default signer.
-    pub fn default_signer(&self) -> Arc<dyn TxSigner<Signature> + Send + Sync + 'static> {
+    pub fn default_signer(&self) -> Arc<dyn TxSigner<PqSignature> + Send + Sync + 'static> {
         self.signers.get(&self.default).cloned().expect("invalid signer")
     }
 
@@ -122,7 +170,7 @@ where
     pub fn signer_by_address(
         &self,
         address: Address,
-    ) -> Option<Arc<dyn TxSigner<Signature> + Send + Sync + 'static>> {
+    ) -> Option<Arc<dyn TxSigner<PqSignature> + Send + Sync + 'static>> {
         self.signers.get(&address).cloned()
     }
 
@@ -130,8 +178,8 @@ where
     pub(crate) async fn sign_transaction_inner(
         &self,
         sender: Address,
-        tx: &mut dyn SignableTransaction<Signature>,
-    ) -> alloy_signer::Result<Signature> {
+        tx: &mut dyn SignableTransaction<PqSignature>,
+    ) -> alloy_signer::Result<PqSignature> {
         self.signer_by_address(sender)
             .ok_or_else(|| {
                 alloy_signer::Error::other(format!("Missing signing credential for {sender}"))

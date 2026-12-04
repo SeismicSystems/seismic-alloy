@@ -360,8 +360,9 @@ impl InputDecryptionElements for SeismicFoundryTxEnvelope {
 mod tests {
     use super::*;
     use alloy_consensus::SignableTransaction;
-    use alloy_primitives::{aliases::U96, Signature};
-    use seismic_alloy_consensus::{TxSeismic, TxSeismicElements};
+    use alloy_primitives::aliases::U96;
+    use seismic_alloy_consensus::{PqSignature, TxSeismic, TxSeismicElements};
+    use seismic_crypto::pq::{SignatureScheme, TxSignatureScheme};
 
     /// Build the EIP-2718 bytes of a signed seismic tx with the given `signed_read`/`to`.
     /// The signature is arbitrary: the decoder gates on `signed_read` before any recovery,
@@ -383,7 +384,8 @@ mod tests {
             },
             authorization_list: vec![],
         };
-        let signature = Signature::new(U256::from(1u64), U256::from(1u64), false);
+        let signature =
+            PqSignature::sign(&TxSignatureScheme::signing_key_from_seed(&[1; 32]), &B256::ZERO);
         let envelope = SeismicFoundryTxEnvelope::Seismic(tx.into_signed(signature).into());
         let mut buf = Vec::new();
         envelope.encode_2718(&mut buf);
