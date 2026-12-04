@@ -19,8 +19,6 @@ use std::hash::{Hash, Hasher};
 
 #[cfg(feature = "serde")]
 use crate::transaction::{Decodable712, Eip712Result, TypedDataRequest};
-#[cfg(feature = "serde")]
-use alloy_consensus::SignableTransaction;
 
 /// The Ethereum [EIP-2718] Transaction Envelope, modified for OP Stack chains.
 ///
@@ -632,6 +630,9 @@ where
 
 impl alloy_consensus::transaction::SignerRecoverable for SeismicTxEnvelope {
     fn recover_signer(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+        if !crate::supports_pq_signature(self) {
+            return Err(alloy_consensus::crypto::RecoveryError::new());
+        }
         self.signature().recover_signer(&self.signature_hash())
     }
 
@@ -811,8 +812,7 @@ impl Encodable2718 for SeismicTxEnvelope {
 #[cfg(feature = "serde")]
 impl Decodable712 for SeismicTxEnvelope {
     fn decode_712(typed_data: &TypedDataRequest) -> Eip712Result<Self> {
-        let tx = TxSeismic::eip712_decode(&typed_data.data)?;
-        Ok(Self::Seismic(tx.into_signed(typed_data.signature.clone())))
+        Ok(Self::Seismic(typed_data.decode_tx()?))
     }
 }
 
@@ -1025,6 +1025,7 @@ mod tests {
             sign(TxSeismic { authorization_list: vec![authorization], ..seismic_tx() }).into(),
         ];
         for envelope in envelopes {
+            assert!(envelope.recover_signer().is_err());
             let encoded = envelope.encoded_2718();
             assert!(<SeismicTxEnvelope>::decode_2718(&mut encoded.as_slice()).is_err());
             assert!(<SeismicTxEnvelope>::decode_2718_permit_seismic_calls(&mut encoded.as_slice())

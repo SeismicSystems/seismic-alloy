@@ -190,6 +190,9 @@ pub struct TxSeismicElements {
 }
 
 impl TxSeismicElements {
+    /// Ciphertext width in the active chain format.
+    pub const ENCAPSULATED_KEY_LEN: usize = TxKem::CIPHERTEXT_LEN;
+
     /// Set the KEM ciphertext, as returned by [`Self::encapsulate`]
     pub fn with_encapsulated_key(mut self, encapsulated_key: Bytes) -> Self {
         self.encapsulated_key = encapsulated_key;
@@ -641,6 +644,18 @@ impl TxSeismic {
     #[cfg(feature = "serde")]
     /// Decodes a [`TypedData`] into a [`TxSeismic`].
     pub fn eip712_decode(typed_data: &TypedData) -> Eip712Result<Self> {
+        if !typed_data.message.get("encapsulatedKey").and_then(|v| v.as_str()).is_some_and(|key| {
+            key.strip_prefix("0x").is_some_and(|hex| hex.len() == 2 * TxKem::CIPHERTEXT_LEN)
+        }) {
+            return Err(Eip712Error::DecodeError("Invalid encapsulatedKey width".into()));
+        }
+        if typed_data
+            .message
+            .get("authorizationList")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(Eip712Error::DecodeError("Unsupported authorization list".into()));
+        }
         // Extract the `message` field from TypedData (JSON format)
         let mut message = serde_json::to_value(&typed_data.message)
             .map_err(|_| Eip712Error::DecodeError("Failed to serialize message".to_string()))?;
@@ -697,8 +712,18 @@ impl TxSeismic {
             tx.to = TxKind::Create;
         }
 
+        if !tx.authorization_list.is_empty() {
+            return Err(Eip712Error::InvalidType);
+        }
         let canonical = tx.eip712_to_type_data();
-        if typed_data.primary_type != canonical.primary_type ||
+        if typed_data.domain != canonical.domain ||
+            typed_data
+                .message
+                .get("authorizationListHash")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<B256>().ok()) !=
+                Some(tx.authorization_list_hash()) ||
+            typed_data.primary_type != canonical.primary_type ||
             typed_data.resolver != canonical.resolver
         {
             return Err(Eip712Error::DecodeError(

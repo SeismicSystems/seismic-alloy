@@ -32,9 +32,20 @@ pub struct PqSignature {
 }
 
 impl PqSignature {
+    /// Public-key byte width in the active chain format.
+    pub const PUBLIC_KEY_LEN: usize = TxSignatureScheme::PUBLIC_KEY_LEN;
+    /// Signature byte width in the active chain format.
+    pub const SIGNATURE_LEN: usize = TxSignatureScheme::SIGNATURE_LEN;
+
     /// Wraps an encoded public key and signature without checking them.
     pub const fn new(public_key: Bytes, signature: Bytes) -> Self {
         Self { public_key, signature }
+    }
+
+    /// Checks the raw wire widths before using the signature at a non-RLP boundary.
+    pub fn has_valid_lengths(&self) -> bool {
+        self.public_key.len() == TxSignatureScheme::PUBLIC_KEY_LEN &&
+            self.signature.len() == TxSignatureScheme::SIGNATURE_LEN
     }
 
     /// Signs `prehash` with `signing_key`.
@@ -106,6 +117,18 @@ impl<'a> arbitrary::Arbitrary<'a> for PqSignature {
         u.fill_buffer(&mut signature)?;
         Ok(Self::new(public_key.into(), signature.into()))
     }
+}
+
+/// Whether the transaction can carry a native signature on this chain.
+pub fn supports_pq_signature(
+    tx: &(impl alloy_consensus::Transaction + crate::InputDecryptionElements),
+) -> bool {
+    matches!(tx.ty(), 1 | 2) ||
+        (tx.ty() == crate::SEISMIC_TX_TYPE_ID &&
+            tx.authorization_list().is_none_or(|list| list.is_empty()) &&
+            tx.get_decryption_elements().is_ok_and(|e| {
+                e.encapsulated_key.len() == crate::TxSeismicElements::ENCAPSULATED_KEY_LEN
+            }))
 }
 
 /// The account address controlled by `public_key`.

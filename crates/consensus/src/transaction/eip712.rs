@@ -12,6 +12,22 @@ pub struct TypedDataRequest {
     pub signature: PqSignature,
 }
 
+#[cfg(feature = "serde")]
+impl TypedDataRequest {
+    /// Reconstruct a signed Seismic transaction from the canonical typed request.
+    pub fn decode_tx(&self) -> Eip712Result<crate::PqSigned<crate::TxSeismic>> {
+        use alloy_consensus::SignableTransaction;
+        if !self.signature.has_valid_lengths() {
+            return Err(Eip712Error::DecodeError("Invalid PQ signature width".into()));
+        }
+        let tx = crate::TxSeismic::eip712_decode(&self.data)?;
+        if !tx.is_eip712() {
+            return Err(Eip712Error::InvalidType);
+        }
+        Ok(tx.into_signed(self.signature.clone()))
+    }
+}
+
 /// [EIP-712] decoding errors.
 /// [EIP-712]: https://eips.ethereum.org/EIPS/eip-712
 #[derive(Clone, Debug)]
