@@ -1286,4 +1286,16 @@ async fn pq_reth_authenticated_estimate_and_empty_read() {
     let call = SeismicTransactionRequest::default().to(contract).with_signed_read();
     let response = provider.seismic_call_raw(SendableTx::Builder(call)).await.unwrap();
     assert_eq!(response.as_ref(), sender.into_word().as_slice());
+
+    // Seismic carries EIP-2930 lists on the wire and ignores them for charging and warming.
+    let mut transfer = SeismicTransactionRequest::default().to(sender);
+    transfer.inner.gas_price = Some(2_000_000_000);
+    transfer.inner.access_list =
+        Some(alloy_rpc_types_eth::AccessList(vec![alloy_rpc_types_eth::AccessListItem {
+            address: sender,
+            storage_keys: vec![B256::ZERO],
+        }]));
+    let receipt = provider.send_transaction(transfer).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.gas_used, 21_000 + TX_SIGNATURE_GAS);
 }
