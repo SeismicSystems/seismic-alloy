@@ -142,12 +142,12 @@ where
     /// Returns `None` if the tx is a deposit transaction.
     pub fn signature_hash(&self) -> B256 {
         match self {
-            Self::Legacy(tx) => tx.signature_hash(),
-            Self::Eip2930(tx) => tx.signature_hash(),
-            Self::Eip1559(tx) => tx.signature_hash(),
-            Self::Eip4844(tx) => tx.signature_hash(),
-            Self::Eip7702(tx) => tx.signature_hash(),
-            Self::Seismic(tx) => tx.signature_hash(),
+            Self::Legacy(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Eip2930(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Eip1559(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Eip4844(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Eip7702(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Seismic(tx) => SignableTransaction::<Signature>::signature_hash(tx),
         }
     }
 
