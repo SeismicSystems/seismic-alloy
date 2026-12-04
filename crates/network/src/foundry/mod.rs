@@ -12,10 +12,8 @@ use alloy_network::{
     NetworkWallet, TransactionBuilder, TransactionBuilderError,
 };
 
-use alloy_consensus::{
-    EthereumTxEnvelope, SignableTransaction, Signed, TxEnvelope, TxType, TypedTransaction,
-};
-use alloy_primitives::{Address, Bytes, ChainId, TxKind, U256};
+use alloy_consensus::{SignableTransaction, Signed, TxEnvelope, TxType};
+use alloy_primitives::{Address, Bytes, ChainId, Signature, TxKind, U256};
 use alloy_provider::fillers::{
     BlobGasFiller, ChainIdFiller, JoinFill, NonceFiller, RecommendedFillers,
 };
@@ -23,7 +21,7 @@ use alloy_rpc_types_eth::AccessList;
 use alloy_serde::WithOtherFields;
 use envelope::SeismicFoundryTxEnvelope;
 use seismic_alloy_consensus::{
-    SeismicTxEnvelope, SeismicTxType, SeismicTypedTransaction, TxSeismic, SEISMIC_TX_TYPE_ID,
+    SeismicSigned, SeismicTxEnvelope, SeismicTxType, TxSeismic, SEISMIC_TX_TYPE_ID,
 };
 use seismic_alloy_rpc_types::{SeismicTransactionReceipt, SeismicTransactionRequest};
 use typed_tx::SeismicFoundryTypedTransaction;
@@ -239,25 +237,7 @@ impl TransactionBuilder<SeismicFoundry> for SeismicTransactionRequest {
                     gas_payment: self.gas_payment,
                 })));
         }
-        let typed_tx = self.build_typed_tx().expect("checked by missing_keys");
-        match typed_tx {
-            SeismicTypedTransaction::Seismic(tx) => Ok(SeismicFoundryTypedTransaction::Seismic(tx)),
-            SeismicTypedTransaction::Legacy(tx) => {
-                Ok(SeismicFoundryTypedTransaction::Ethereum(TypedTransaction::Legacy(tx)))
-            }
-            SeismicTypedTransaction::Eip2930(tx) => {
-                Ok(SeismicFoundryTypedTransaction::Ethereum(TypedTransaction::Eip2930(tx)))
-            }
-            SeismicTypedTransaction::Eip1559(tx) => {
-                Ok(SeismicFoundryTypedTransaction::Ethereum(TypedTransaction::Eip1559(tx)))
-            }
-            SeismicTypedTransaction::Eip4844(tx) => {
-                Ok(SeismicFoundryTypedTransaction::Ethereum(TypedTransaction::Eip4844(tx.into())))
-            }
-            SeismicTypedTransaction::Eip7702(tx) => {
-                Ok(SeismicFoundryTypedTransaction::Ethereum(TypedTransaction::Eip7702(tx)))
-            }
-        }
+        Ok(self.build_typed_tx().expect("checked by missing_keys").into())
     }
 
     async fn build<W: NetworkWallet<SeismicFoundry>>(
@@ -269,32 +249,21 @@ impl TransactionBuilder<SeismicFoundry> for SeismicTransactionRequest {
     }
 }
 
-impl From<alloy_consensus::Signed<TxSeismic>> for SeismicFoundryTxEnvelope {
+impl From<SeismicSigned<TxSeismic>> for SeismicFoundryTxEnvelope {
+    fn from(tx: SeismicSigned<TxSeismic>) -> Self {
+        SeismicFoundryTxEnvelope::Seismic(tx.into())
+    }
+}
+
+impl From<Signed<TxSeismic>> for SeismicFoundryTxEnvelope {
     fn from(tx: Signed<TxSeismic>) -> Self {
-        SeismicFoundryTxEnvelope::Seismic(tx)
+        SeismicFoundryTxEnvelope::Seismic(tx.into())
     }
 }
 
 impl From<SeismicTxEnvelope> for SeismicFoundryTxEnvelope {
     fn from(value: SeismicTxEnvelope) -> Self {
-        match value {
-            SeismicTxEnvelope::Seismic(tx) => SeismicFoundryTxEnvelope::Seismic(tx),
-            SeismicTxEnvelope::Eip1559(tx) => {
-                SeismicFoundryTxEnvelope::Ethereum(EthereumTxEnvelope::Eip1559(tx))
-            }
-            SeismicTxEnvelope::Eip2930(tx) => {
-                SeismicFoundryTxEnvelope::Ethereum(EthereumTxEnvelope::Eip2930(tx))
-            }
-            SeismicTxEnvelope::Eip4844(tx) => {
-                SeismicFoundryTxEnvelope::Ethereum(EthereumTxEnvelope::Eip4844(tx.into()))
-            }
-            SeismicTxEnvelope::Eip7702(tx) => {
-                SeismicFoundryTxEnvelope::Ethereum(EthereumTxEnvelope::Eip7702(tx))
-            }
-            SeismicTxEnvelope::Legacy(tx) => {
-                SeismicFoundryTxEnvelope::Ethereum(EthereumTxEnvelope::Legacy(tx))
-            }
-        }
+        SeismicFoundryTxEnvelope::Seismic(value)
     }
 }
 
@@ -323,15 +292,16 @@ impl NetworkWallet<SeismicFoundry> for EthereumWallet {
         let signed_envelope = match tx {
             SeismicFoundryTypedTransaction::Seismic(mut tx) => {
                 let signature = tx_signer.sign_transaction(&mut tx).await?;
-                let signed_tx = tx.into_signed(signature).into();
-                signed_tx
+                let signed_tx: SeismicTxEnvelope =
+                    SignableTransaction::<Signature>::into_signed(tx, signature).into();
+                signed_tx.into()
             }
             SeismicFoundryTypedTransaction::Ethereum(tx) => {
                 let signed_tx =
                     NetworkWallet::<Ethereum>::sign_transaction_from(self, sender, tx).await?;
                 match signed_tx {
-                    TxEnvelope::Eip1559(tx) => SeismicTxEnvelope::Eip1559(tx),
-                    TxEnvelope::Eip2930(tx) => SeismicTxEnvelope::Eip2930(tx),
+                    TxEnvelope::Eip1559(tx) => SeismicTxEnvelope::from(tx),
+                    TxEnvelope::Eip2930(tx) => SeismicTxEnvelope::from(tx),
                     TxEnvelope::Eip4844(tx) => {
                         SeismicTxEnvelope::Eip4844(tx.map(|inner_tx| inner_tx.into()))
                     }
@@ -352,9 +322,8 @@ impl NetworkWallet<SeismicFoundry> for EthereumWallet {
 mod gas_payment_tests {
     use super::*;
     use alloy_consensus::{transaction::Recovered, TxLegacy};
-    use alloy_primitives::Signature;
     use alloy_rpc_types_eth::Transaction;
-    use seismic_alloy_consensus::GasPayment;
+    use seismic_alloy_consensus::{GasPayment, SeismicTypedTransaction};
 
     use crate::SeismicReth;
 
@@ -444,9 +413,11 @@ mod gas_payment_tests {
                 ..Default::default()
             };
             // This is a conversion test, not a signer-recovery test.
-            let envelope = SeismicFoundryTxEnvelope::Seismic(
-                tx.clone().into_signed(Signature::new(U256::from(1), U256::from(2), false)),
-            );
+            let envelope =
+                SeismicFoundryTxEnvelope::from(SignableTransaction::<Signature>::into_signed(
+                    tx.clone(),
+                    Signature::new(U256::from(1), U256::from(2), false),
+                ));
             let response = SeismicFoundryRpcTransaction(WithOtherFields::new(Transaction {
                 inner: Recovered::new_unchecked(envelope, sender),
                 block_hash: None,

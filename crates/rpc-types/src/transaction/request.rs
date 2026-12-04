@@ -11,8 +11,9 @@ use alloy_rpc_types_eth::{AccessList, TransactionInput, TransactionRequest};
 use alloy_serde::WithOtherFields;
 use seismic_alloy_consensus::{
     Decodable712, Eip712Result, GasPayment, InputDecryptionElements, InputDecryptionElementsError,
-    SeismicTxEnvelope, SeismicTxType, SeismicTypedTransaction, TxSeismic, TxSeismicElements,
-    TxSeismicMetadata, TypedDataRequest, SEISMIC_TX_TYPE_ID,
+    SeismicSignable, SeismicSignature, SeismicSigned, SeismicSignedTx, SeismicTxEnvelope,
+    SeismicTxType, SeismicTypedTransaction, TxSeismic, TxSeismicElements, TxSeismicMetadata,
+    TypedDataRequest, SEISMIC_TX_TYPE_ID,
 };
 
 /// Builder for [`SeismicTypedTransaction`].
@@ -485,10 +486,23 @@ where
     T: SignableTransaction<Signature> + Into<SeismicTransactionRequest>,
 {
     fn from(value: Signed<T, Signature>) -> Self {
-        #[cfg(feature = "k256")]
-        let from = value.recover_signer().ok();
-        #[cfg(not(feature = "k256"))]
-        let from = None;
+        let from = SeismicSignature::Ecdsa(*value.signature())
+            .recover_signer(&value.signature_hash())
+            .ok();
+
+        let mut inner: SeismicTransactionRequest = value.strip_signature().into();
+        inner.inner.from = from;
+
+        inner
+    }
+}
+
+impl<T> From<SeismicSigned<T>> for SeismicTransactionRequest
+where
+    T: SeismicSignable + Into<SeismicTransactionRequest>,
+{
+    fn from(value: SeismicSigned<T>) -> Self {
+        let from = SeismicSignedTx::recover_signer(&value).ok();
 
         let mut inner: SeismicTransactionRequest = value.strip_signature().into();
         inner.inner.from = from;
@@ -602,11 +616,7 @@ impl TransactionBuilder7702 for SeismicTransactionRequest {
 
 impl Decodable712 for SeismicTransactionRequest {
     fn decode_712(typed_data: &TypedDataRequest) -> Eip712Result<Self> {
-        let tx = TxSeismic::eip712_decode(&typed_data.data)?;
-        let signed_tx = tx.into_signed(typed_data.signature);
-
-        // Note: into will not recover the signer address unless the k256 feature is enabled
-        Ok(signed_tx.into())
+        Ok(typed_data.decode_tx()?.into())
     }
 }
 

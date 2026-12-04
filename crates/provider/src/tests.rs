@@ -38,14 +38,13 @@ use alloy_node_bindings::{Anvil, AnvilInstance};
 use alloy_primitives::{address, hex, keccak256, Address, Bytes, FixedBytes, TxKind, B256, U256};
 use alloy_provider::{ext::AnvilApi, fillers::TxFiller, Provider, SendableTx};
 use alloy_rpc_types_eth::Filter;
-use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{sol, SolEvent};
 use futures_util::StreamExt;
-use seismic_alloy_consensus::SeismicReceiptEnvelope;
+use seismic_alloy_consensus::{SeismicReceiptEnvelope, ML_DSA_65_SIGNATURE_GAS};
 use seismic_alloy_network::{
     fillers::{SeismicElementsFiller, SeismicGasFiller},
     foundry::{builder::seismic_foundry_tx_builder, SeismicFoundry},
-    wallet::SeismicWallet,
+    wallet::{PqSigner, SeismicWallet},
 };
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
 
@@ -360,7 +359,7 @@ sol! {
 #[tokio::test]
 async fn test_estimate_twin_encrypts_under_the_provider_pubkey() {
     let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let signer: PrivateKeySigner = anvil.keys()[0].clone().into();
+    let signer = PqSigner::from_seed(&anvil.keys()[0].to_bytes().into());
     let sender = signer.address();
     let wallet = SeismicWallet::<SeismicFoundry>::from(signer);
     let provider = crate::SeismicProviderBuilder::new()
@@ -405,7 +404,7 @@ async fn test_estimate_twin_encrypts_under_the_provider_pubkey() {
         SendableTx::Builder(builder) => builder.gas_limit(),
         SendableTx::Envelope(_) => None,
     };
-    assert_eq!(gas, Some(21001), "expected the STOP recipient's gas");
+    assert_eq!(gas, Some(21001 + ML_DSA_65_SIGNATURE_GAS), "expected the STOP recipient's gas");
 }
 
 async fn deploy_test_contract(
@@ -774,7 +773,7 @@ async fn test_call_ext_with_params_send() {
 }
 
 fn get_wallet(anvil: &AnvilInstance) -> SeismicWallet<SeismicFoundry> {
-    let bob: PrivateKeySigner = anvil.keys()[1].clone().into();
+    let bob = PqSigner::from_seed(&anvil.keys()[1].to_bytes().into());
     SeismicWallet::from(bob)
 }
 

@@ -5,7 +5,7 @@ pub use alloy_network::*;
 
 use crate::fillers::SeismicGasFiller;
 use alloy_consensus::{SignableTransaction, TxEnvelope, TxType, TypedTransaction};
-use alloy_primitives::{Address, Bytes, ChainId, TxKind, U256};
+use alloy_primitives::{Address, Bytes, ChainId, Signature, TxKind, U256};
 use alloy_provider::fillers::{
     BlobGasFiller, ChainIdFiller, JoinFill, NonceFiller, RecommendedFillers, SimpleNonceManager,
 };
@@ -229,7 +229,7 @@ impl NetworkWallet<SeismicReth> for EthereumWallet {
                 .sign_transaction(&mut tx)
                 .await?;
 
-            Ok(tx.into_signed(signature).into())
+            Ok(SignableTransaction::<Signature>::into_signed(tx, signature).into())
         } else {
             let tx = match tx {
                 SeismicTypedTransaction::Legacy(tx) => TypedTransaction::Legacy(tx),
@@ -243,8 +243,8 @@ impl NetworkWallet<SeismicReth> for EthereumWallet {
             let tx = NetworkWallet::<Ethereum>::sign_transaction_from(self, sender, tx).await?;
 
             Ok(match tx {
-                TxEnvelope::Eip1559(tx) => SeismicTxEnvelope::Eip1559(tx),
-                TxEnvelope::Eip2930(tx) => SeismicTxEnvelope::Eip2930(tx),
+                TxEnvelope::Eip1559(tx) => SeismicTxEnvelope::from(tx),
+                TxEnvelope::Eip2930(tx) => SeismicTxEnvelope::from(tx),
                 TxEnvelope::Eip4844(tx) => {
                     SeismicTxEnvelope::Eip4844(tx.map(|inner_tx| inner_tx.into()))
                 }
