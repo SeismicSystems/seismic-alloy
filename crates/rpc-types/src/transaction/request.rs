@@ -214,6 +214,15 @@ impl SeismicTransactionRequest {
     /// Builds [`SeismicTypedTransaction`] from this builder. See
     /// [`TransactionRequest::build_typed_tx`] for more info.
     pub fn build_typed_tx(self) -> Result<SeismicTypedTransaction, Self> {
+        if !self.supported_for_signing() {
+            return Err(self);
+        }
+        self.build_simulation_tx()
+    }
+
+    /// Construct the unsigned execution object for RPC simulations, which can represent
+    /// legacy fee fields independently of the chain's signed-envelope admission rules.
+    pub fn build_simulation_tx(self) -> Result<SeismicTypedTransaction, Self> {
         if self.validate_seismic_consistency().is_err() {
             return Err(self);
         }
@@ -325,10 +334,19 @@ impl SeismicTransactionRequest {
         self.inner.preferred_type().into()
     }
 
+    fn supported_for_signing(&self) -> bool {
+        matches!(
+            self.preferred_type(),
+            SeismicTxType::Eip2930 | SeismicTxType::Eip1559 | SeismicTxType::Seismic
+        ) && self.inner.transaction_type.is_none_or(|ty| matches!(ty, 1 | 2 | TxSeismic::TX_TYPE)) &&
+            self.inner.authorization_list.as_ref().is_none_or(Vec::is_empty)
+    }
+
     /// Return the tx type this request can be built as. Computed by checking
     /// the preferred type, and then checking for completeness.
     pub fn buildable_type(&self) -> Option<SeismicTxType> {
         self.validate_seismic_consistency().ok()?;
+        self.supported_for_signing().then_some(())?;
         let pref = self.preferred_type();
         match pref {
             SeismicTxType::Seismic => self.complete_seismic().ok(),
@@ -351,6 +369,12 @@ impl SeismicTransactionRequest {
     /// - Err((type, missing)) if some keys are missing to build the preferred type.
     pub fn missing_keys(&self) -> Result<SeismicTxType, (SeismicTxType, Vec<&'static str>)> {
         let pref = self.preferred_type();
+        if !self.supported_for_signing() {
+            return Err((
+                pref,
+                alloc::vec!["supported transaction type and empty authorization list"],
+            ));
+        }
         if self.validate_seismic_consistency().is_err() {
             return Err((pref, alloc::vec!["valid gas_payment/transaction type"]));
         }
@@ -781,7 +805,7 @@ mod tests {
             ..Default::default()
         }
         .into();
-        standard.build_typed_tx().unwrap();
+        assert!(standard.build_typed_tx().is_err());
     }
 
     #[test]

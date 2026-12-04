@@ -655,6 +655,13 @@ impl TxSeismic {
     #[cfg(feature = "serde")]
     /// Decodes a [`TypedData`] into a [`TxSeismic`].
     pub fn eip712_decode(typed_data: &TypedData) -> Eip712Result<Self> {
+        if typed_data
+            .message
+            .get("authorizationList")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(Eip712Error::DecodeError("Unsupported authorization list".into()));
+        }
         // Extract the `message` field from TypedData (JSON format)
         let mut message = serde_json::to_value(&typed_data.message)
             .map_err(|_| Eip712Error::DecodeError("Failed to serialize message".to_string()))?;
@@ -711,8 +718,18 @@ impl TxSeismic {
             tx.to = TxKind::Create;
         }
 
+        if !tx.authorization_list.is_empty() {
+            return Err(Eip712Error::InvalidType);
+        }
         let canonical = tx.eip712_to_type_data();
-        if typed_data.primary_type != canonical.primary_type ||
+        if typed_data.domain != canonical.domain ||
+            typed_data
+                .message
+                .get("authorizationListHash")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<B256>().ok()) !=
+                Some(tx.authorization_list_hash()) ||
+            typed_data.primary_type != canonical.primary_type ||
             typed_data.resolver != canonical.resolver
         {
             return Err(Eip712Error::DecodeError(

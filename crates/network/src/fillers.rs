@@ -35,6 +35,17 @@ where
         .map_err(|e| TransportErrorKind::custom_str(&format!("Error parsing TEE pubkey: {:?}", e)))
 }
 
+/// Whether a plain (non-seismic) request has no access list. The network does not accept legacy
+/// transactions, and a request priced by `gas_price` builds as one unless it has an access list;
+/// with one, even empty, it builds as EIP-2930.
+fn needs_access_list<N: SeismicNetwork>(tx: &N::TransactionRequest) -> bool
+where
+    N::TransactionRequest: AsRef<SeismicTransactionRequest>,
+    N::UnsignedTx: Send + Sync,
+{
+    !tx.as_ref().is_seismic() && tx.access_list().is_none()
+}
+
 /// Gas filler for the Seismic provider. The node sanitizes `from` on all
 /// unsigned `eth_estimateGas` requests to prevent caller-spoofing attacks
 /// against msg.sender-gated private state. When a wallet is available, the
@@ -100,6 +111,9 @@ where
     type Fillable = (Option<GasFillable>, Option<(u128, u64, RpcClient, Option<Bytes>)>);
 
     fn status(&self, tx: &<N as Network>::TransactionRequest) -> FillerControlFlow {
+        if needs_access_list::<N>(tx) {
+            return FillerControlFlow::Ready;
+        }
         if self.wallet.is_some() {
             // With wallet: treat all txs as legacy for status purposes.
             // Gas estimation is deferred to fill() where we can sign.
@@ -169,9 +183,15 @@ where
     async fn fill(
         &self,
         fillable: Self::Fillable,
-        tx: SendableTx<N>,
+        mut tx: SendableTx<N>,
     ) -> TransportResult<SendableTx<N>> {
         let (immediate_fill, deferred_estimate) = fillable;
+
+        if let Some(builder) = tx.as_mut_builder() {
+            if needs_access_list::<N>(builder) {
+                builder.set_access_list(Default::default());
+            }
+        }
 
         if let Some(gas_fillable) = immediate_fill {
             GasFiller::fill(&self.inner, gas_fillable, tx).await

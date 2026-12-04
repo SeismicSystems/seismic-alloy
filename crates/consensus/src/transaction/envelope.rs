@@ -613,6 +613,14 @@ where
 #[cfg(feature = "k256")]
 impl alloy_consensus::transaction::SignerRecoverable for SeismicTxEnvelope {
     fn recover_signer(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+        let supported = match self {
+            Self::Eip2930(_) | Self::Eip1559(_) => true,
+            Self::Seismic(tx) => tx.tx().authorization_list.is_empty(),
+            Self::Legacy(_) | Self::Eip4844(_) | Self::Eip7702(_) => false,
+        };
+        if !supported {
+            return Err(alloy_consensus::crypto::RecoveryError::new());
+        }
         let signature_hash = match self {
             Self::Legacy(tx) => tx.signature_hash(),
             Self::Eip2930(tx) => tx.signature_hash(),
@@ -633,6 +641,14 @@ impl alloy_consensus::transaction::SignerRecoverable for SeismicTxEnvelope {
     }
 
     fn recover_signer_unchecked(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+        let supported = match self {
+            Self::Eip2930(_) | Self::Eip1559(_) => true,
+            Self::Seismic(tx) => tx.tx().authorization_list.is_empty(),
+            Self::Legacy(_) | Self::Eip4844(_) | Self::Eip7702(_) => false,
+        };
+        if !supported {
+            return Err(alloy_consensus::crypto::RecoveryError::new());
+        }
         let signature_hash = match self {
             Self::Legacy(tx) => tx.signature_hash(),
             Self::Eip2930(tx) => tx.signature_hash(),
@@ -694,10 +710,22 @@ where
         match ty.try_into().map_err(|_| Eip2718Error::UnexpectedType(ty))? {
             SeismicTxType::Eip2930 => Ok(Self::Eip2930(TxEip2930::rlp_decode_signed(buf)?)),
             SeismicTxType::Eip1559 => Ok(Self::Eip1559(TxEip1559::rlp_decode_signed(buf)?)),
-            SeismicTxType::Eip4844 => Ok(Self::Eip4844(Eip4844::rlp_decode_signed(buf)?)),
-            SeismicTxType::Eip7702 => Ok(Self::Eip7702(TxEip7702::rlp_decode_signed(buf)?)),
+            // Blob proofs rest on KZG commitments, which are not post-quantum.
+            SeismicTxType::Eip4844 => {
+                Err(alloy_rlp::Error::Custom("eip4844 transactions are not supported").into())
+            }
+            // EIP-7702 authorizations are ECDSA signatures.
+            SeismicTxType::Eip7702 => {
+                Err(alloy_rlp::Error::Custom("eip7702 transactions are not supported").into())
+            }
             SeismicTxType::Seismic => {
                 let tx = TxSeismic::rlp_decode_signed(buf)?;
+                if !tx.tx().authorization_list.is_empty() {
+                    return Err(alloy_rlp::Error::Custom(
+                        "eip7702 authorizations are not supported",
+                    )
+                    .into());
+                }
                 // TODO(samlaf): transform this replaying-signed-read-as-write invariant
                 // into a cryptographic property of the signature scheme rather than a runtime
                 // check. Right now if anyone adds a new ingress path (like we had
@@ -754,8 +782,8 @@ where
         Self::typed_decode_inner(ty, buf, true)
     }
 
-    fn fallback_decode(buf: &mut &[u8]) -> Eip2718Result<Self> {
-        Ok(Self::Legacy(TxLegacy::rlp_decode_signed(buf)?))
+    fn fallback_decode(_buf: &mut &[u8]) -> Eip2718Result<Self> {
+        Err(alloy_rlp::Error::Custom("legacy transactions are not supported").into())
     }
 }
 
