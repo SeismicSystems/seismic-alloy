@@ -260,7 +260,7 @@ impl SeismicTransactionRequest {
 
     fn decrypt_to_tx_request(
         &self,
-        secret_key: &seismic_crypto::secp256k1::SecretKey,
+        secret_key: &seismic_crypto::pq::TxDecapsulationKey,
     ) -> Result<TransactionRequest, InputDecryptionElementsError> {
         if self.seismic_elements.is_some() {
             let sender = match self.from {
@@ -287,7 +287,7 @@ impl SeismicTransactionRequest {
     /// Decrypts the seismic elements and returns a [`TransactionRequest`].
     pub fn to_transaction_request(
         &self,
-        secret_key: &seismic_crypto::secp256k1::SecretKey,
+        secret_key: &seismic_crypto::pq::TxDecapsulationKey,
     ) -> Result<TransactionRequest, InputDecryptionElementsError> {
         match self.transaction_type {
             Some(SEISMIC_TX_TYPE_ID) => {
@@ -339,7 +339,10 @@ impl SeismicTransactionRequest {
             self.preferred_type(),
             SeismicTxType::Eip2930 | SeismicTxType::Eip1559 | SeismicTxType::Seismic
         ) && self.inner.transaction_type.is_none_or(|ty| matches!(ty, 1 | 2 | TxSeismic::TX_TYPE)) &&
-            self.inner.authorization_list.as_ref().is_none_or(Vec::is_empty)
+            self.inner.authorization_list.as_ref().is_none_or(Vec::is_empty) &&
+            self.seismic_elements.as_ref().is_none_or(|e| {
+                e.encapsulated_key.len() == TxSeismicElements::ENCAPSULATED_KEY_LEN
+            })
     }
 
     /// Return the tx type this request can be built as. Computed by checking
@@ -625,7 +628,7 @@ impl Decodable712 for SeismicTransactionRequest {
 
 impl InputDecryptionElements for SeismicTransactionRequest {
     fn get_decryption_elements(&self) -> Result<TxSeismicElements, InputDecryptionElementsError> {
-        self.seismic_elements.ok_or(InputDecryptionElementsError::NoElements)
+        self.seismic_elements.clone().ok_or(InputDecryptionElementsError::NoElements)
     }
 
     fn get_input(&self) -> Result<Bytes, InputDecryptionElementsError> {
@@ -657,6 +660,7 @@ impl InputDecryptionElements for SeismicTransactionRequest {
             },
             seismic_elements: self
                 .seismic_elements
+                .clone()
                 .ok_or(InputDecryptionElementsError::NoElements)?,
         })
     }
@@ -847,8 +851,8 @@ mod tests {
             .seismic();
         req.inner.chain_id = Some(1);
 
-        let sk = seismic_crypto::well_known_tx_io_keypair().secret_key();
-        let result = req.to_transaction_request(&sk);
+        let keypair = seismic_crypto::pq::TxIoKeypair::well_known();
+        let result = req.to_transaction_request(keypair.secret_key());
         assert!(result.is_err(), "to_transaction_request should return Err when input is missing");
     }
 }
