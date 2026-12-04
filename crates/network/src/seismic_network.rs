@@ -6,8 +6,8 @@ use alloy_primitives::{Address, Bytes};
 use alloy_provider::fillers::RecommendedFillers;
 use alloy_rpc_types_eth::TransactionInput;
 use seismic_alloy_consensus::{
-    InputDecryptionElements, InputDecryptionElementsError, SeismicTxEnvelope, TxSeismicElements,
-    TypedDataRequest, SEISMIC_TX_TYPE_ID,
+    InputDecryptionElements, InputDecryptionElementsError, PqSignedTx, SeismicTxEnvelope,
+    TxSeismicElements, TypedDataRequest, SEISMIC_TX_TYPE_ID,
 };
 
 /// A trait for networks that support seismic elements.
@@ -101,12 +101,14 @@ impl SeismicNetwork for SeismicReth {
                 let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                 Ok(t.into_signed(sig).into())
             }
-            Self::UnsignedTx::Seismic(mut t) if t.authorization_list.is_empty() => {
+            Self::UnsignedTx::Seismic(mut t)
+                if seismic_alloy_consensus::supports_pq_signature(&t) =>
+            {
                 let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                 Ok(t.into_signed(sig).into())
             }
             _ => Err(alloy_signer::Error::other(
-                "Unsupported transaction type or authorization list",
+                "Unsupported PQ transaction type or authorization list",
             )),
         }
     }
@@ -121,19 +123,14 @@ impl SeismicNetwork for SeismicReth {
     fn extract_seismic_metadata(
         envelope: &Self::TxEnvelope,
     ) -> Option<seismic_alloy_consensus::TxSeismicMetadata> {
-        use alloy_consensus::transaction::SignableTransaction;
-        use alloy_primitives::Address;
         use seismic_alloy_consensus::{SeismicTxEnvelope, TxLegacyFields, TxSeismicMetadata};
 
         match envelope {
             SeismicTxEnvelope::Seismic(signed_tx) => {
                 let tx_seismic = signed_tx.tx();
-                let signature = signed_tx.signature();
 
                 // Recover sender from signature
-                let signature_hash = tx_seismic.signature_hash();
-                let recovered_pubkey = signature.recover_from_prehash(&signature_hash).ok()?;
-                let sender = Address::from_public_key(&recovered_pubkey);
+                let sender = signed_tx.recover_signer().ok()?;
 
                 Some(TxSeismicMetadata {
                     sender,
@@ -206,19 +203,21 @@ impl SeismicNetwork for SeismicFoundry {
                         let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                         t.into_signed(sig).into()
                     }
-                    _ => return Err(alloy_signer::Error::other("Unsupported transaction type")),
+                    _ => return Err(alloy_signer::Error::other("Unsupported PQ transaction type")),
                 };
                 Ok(signed.into())
             }
             Self::UnsignedTx::Unknown(_) => {
                 return Err(alloy_signer::Error::other("Cannot sign unknown transaction type"));
             }
-            Self::UnsignedTx::Seismic(mut t) if t.authorization_list.is_empty() => {
+            Self::UnsignedTx::Seismic(mut t)
+                if seismic_alloy_consensus::supports_pq_signature(&t) =>
+            {
                 let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                 Ok(t.into_signed(sig).into())
             }
             _ => Err(alloy_signer::Error::other(
-                "Unsupported transaction type or authorization list",
+                "Unsupported PQ transaction type or authorization list",
             )),
         }
     }

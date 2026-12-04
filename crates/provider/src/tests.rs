@@ -38,19 +38,23 @@ use alloy_node_bindings::{Anvil, AnvilInstance};
 use alloy_primitives::{address, hex, keccak256, Address, Bytes, FixedBytes, TxKind, B256, U256};
 use alloy_provider::{ext::AnvilApi, fillers::TxFiller, Provider, SendableTx};
 use alloy_rpc_types_eth::Filter;
-use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{sol, SolEvent};
 use futures_util::StreamExt;
 use seismic_alloy_consensus::SeismicReceiptEnvelope;
 use seismic_alloy_network::{
     fillers::{SeismicElementsFiller, SeismicGasFiller},
     foundry::{builder::seismic_foundry_tx_builder, SeismicFoundry},
-    wallet::SeismicWallet,
+    wallet::{PqSigner, SeismicWallet},
 };
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
+use seismic_crypto::pq::{SignatureScheme, TxSignatureScheme};
 
 /// Path to local sanvil binary for local testing
 const SANVIL_PATH: &str = "sanvil";
+
+/// Intrinsic gas the node charges for a transaction's public key and signature: 16 per byte.
+const TX_SIGNATURE_GAS: u64 =
+    16 * (TxSignatureScheme::PUBLIC_KEY_LEN + TxSignatureScheme::SIGNATURE_LEN) as u64;
 
 // ========================================================================
 // Provider basics — TEE pubkey, send tx, deploy, seismic_call (signed & unsigned)
@@ -354,13 +358,14 @@ sol! {
 }
 
 /// Helper: deploy the SeismicCounter test contract
-/// The elements filler skips empty calldata, so the request's encryption pubkey is whatever
-/// the caller set. The estimate twin encrypts under the provider's secret key, so its pubkey
-/// must be the provider's or the node derives a different key and authentication fails.
+/// The elements filler skips empty calldata, so the request's encapsulated key is whatever
+/// the caller set. The estimate twin encrypts under the provider's shared secret, so its
+/// encapsulated key must be the provider's or the node derives a different key and
+/// authentication fails.
 #[tokio::test]
-async fn test_estimate_twin_encrypts_under_the_provider_pubkey() {
+async fn test_estimate_twin_encrypts_under_the_provider_encapsulated_key() {
     let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let signer: PrivateKeySigner = anvil.keys()[0].clone().into();
+    let signer = PqSigner::from_seed(&anvil.keys()[0].to_bytes().into());
     let sender = signer.address();
     let wallet = SeismicWallet::<SeismicFoundry>::from(signer);
     let provider = crate::SeismicProviderBuilder::new()
@@ -405,7 +410,7 @@ async fn test_estimate_twin_encrypts_under_the_provider_pubkey() {
         SendableTx::Builder(builder) => builder.gas_limit(),
         SendableTx::Envelope(_) => None,
     };
-    assert_eq!(gas, Some(21001), "expected the STOP recipient's gas");
+    assert_eq!(gas, Some(21001 + TX_SIGNATURE_GAS), "expected the STOP recipient's gas");
 }
 
 async fn deploy_test_contract(
@@ -774,7 +779,7 @@ async fn test_call_ext_with_params_send() {
 }
 
 fn get_wallet(anvil: &AnvilInstance) -> SeismicWallet<SeismicFoundry> {
-    let bob: PrivateKeySigner = anvil.keys()[1].clone().into();
+    let bob = PqSigner::from_seed(&anvil.keys()[1].to_bytes().into());
     SeismicWallet::from(bob)
 }
 

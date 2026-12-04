@@ -1,7 +1,8 @@
 //! Typed transaction types and utilities
 use crate::{
-    InputDecryptionElements, InputDecryptionElementsError, SeismicTxEnvelope, SeismicTxType,
-    TxSeismic, TxSeismicElements, TxSeismicMetadata,
+    transaction::pq_signed::tx_hash, InputDecryptionElements, InputDecryptionElementsError,
+    PqSignable, PqSignature, SeismicTxEnvelope, SeismicTxType, TxSeismic, TxSeismicElements,
+    TxSeismicMetadata,
 };
 use alloy_consensus::{
     transaction::{RlpEcdsaDecodableTx, RlpEcdsaEncodableTx},
@@ -102,7 +103,7 @@ where
         + Clone
         + serde::de::DeserializeOwned
         + serde::Serialize
-        + SignableTransaction<Signature>,
+        + PqSignable,
 {
     fn from(envelope: SeismicTxEnvelope<Eip4844>) -> Self {
         match envelope {
@@ -123,7 +124,7 @@ where
         + Clone
         + serde::de::DeserializeOwned
         + serde::Serialize
-        + SignableTransaction<Signature>,
+        + PqSignable,
 {
     /// Return the [`SeismicTxType`] of the inner txn.
     pub const fn tx_type(&self) -> SeismicTxType {
@@ -142,12 +143,12 @@ where
     /// Returns `None` if the tx is a deposit transaction.
     pub fn signature_hash(&self) -> B256 {
         match self {
-            Self::Legacy(tx) => SignableTransaction::<Signature>::signature_hash(tx),
-            Self::Eip2930(tx) => SignableTransaction::<Signature>::signature_hash(tx),
-            Self::Eip1559(tx) => SignableTransaction::<Signature>::signature_hash(tx),
-            Self::Eip4844(tx) => SignableTransaction::<Signature>::signature_hash(tx),
-            Self::Eip7702(tx) => SignableTransaction::<Signature>::signature_hash(tx),
-            Self::Seismic(tx) => tx.signature_hash(),
+            Self::Legacy(tx) => SignableTransaction::<PqSignature>::signature_hash(tx),
+            Self::Eip2930(tx) => SignableTransaction::<PqSignature>::signature_hash(tx),
+            Self::Eip1559(tx) => SignableTransaction::<PqSignature>::signature_hash(tx),
+            Self::Eip4844(tx) => SignableTransaction::<PqSignature>::signature_hash(tx),
+            Self::Eip7702(tx) => SignableTransaction::<PqSignature>::signature_hash(tx),
+            Self::Seismic(tx) => SignableTransaction::<PqSignature>::signature_hash(tx),
         }
     }
 
@@ -576,6 +577,12 @@ impl RlpEcdsaEncodableTx for SeismicTypedTransaction {
         }
     }
 }
+impl alloy_consensus::transaction::TxHashable<PqSignature> for SeismicTypedTransaction {
+    fn tx_hash_with_type(&self, signature: &PqSignature, _ty: u8) -> TxHash {
+        tx_hash(self, signature, self.ty())
+    }
+}
+
 #[cfg(feature = "serde")]
 mod serde_from {
     //! NB: Why do we need this?
@@ -592,7 +599,7 @@ mod serde_from {
 
     #[derive(Debug, serde::Deserialize)]
     #[serde(bound(
-        deserialize = "Eip4844: serde::de::DeserializeOwned + RlpEcdsaEncodableTx + Clone + serde::Serialize + SignableTransaction<Signature>"
+        deserialize = "Eip4844: serde::de::DeserializeOwned + RlpEcdsaEncodableTx + Clone + serde::Serialize + PqSignable"
     ))]
     #[serde(untagged)]
     pub(crate) enum MaybeTaggedTypedTransaction<Eip4844>
@@ -602,7 +609,7 @@ mod serde_from {
             + Clone
             + serde::de::DeserializeOwned
             + serde::Serialize
-            + SignableTransaction<Signature>,
+            + PqSignable,
     {
         Tagged(TaggedTypedTransaction<Eip4844>),
         Untagged(TxLegacy),
@@ -610,7 +617,7 @@ mod serde_from {
 
     #[derive(Debug, serde::Serialize, serde::Deserialize)]
     #[serde(bound(
-        deserialize = "Eip4844: serde::de::DeserializeOwned + RlpEcdsaEncodableTx + Clone + serde::Serialize + SignableTransaction<Signature>"
+        deserialize = "Eip4844: serde::de::DeserializeOwned + RlpEcdsaEncodableTx + Clone + serde::Serialize + PqSignable"
     ))]
     #[serde(tag = "type")]
     pub(crate) enum TaggedTypedTransaction<Eip4844 = TxEip4844>
@@ -620,7 +627,7 @@ mod serde_from {
             + Clone
             + serde::de::DeserializeOwned
             + serde::Serialize
-            + SignableTransaction<Signature>,
+            + PqSignable,
     {
         /// Legacy transaction
         #[serde(rename = "0x00", alias = "0x0")]
@@ -649,7 +656,7 @@ mod serde_from {
             + Clone
             + serde::de::DeserializeOwned
             + serde::Serialize
-            + SignableTransaction<Signature>,
+            + PqSignable,
     {
         fn from(value: MaybeTaggedTypedTransaction<Eip4844>) -> Self {
             match value {
@@ -666,7 +673,7 @@ mod serde_from {
             + Clone
             + serde::de::DeserializeOwned
             + serde::Serialize
-            + SignableTransaction<Signature>,
+            + PqSignable,
     {
         fn from(value: TaggedTypedTransaction<Eip4844>) -> Self {
             match value {
@@ -687,7 +694,7 @@ mod serde_from {
             + Clone
             + serde::de::DeserializeOwned
             + serde::Serialize
-            + SignableTransaction<Signature>,
+            + PqSignable,
     {
         fn from(value: SeismicTypedTransaction<Eip4844>) -> Self {
             match value {

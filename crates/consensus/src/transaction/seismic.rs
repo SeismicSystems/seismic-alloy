@@ -1,7 +1,7 @@
 //! Seismic transaction types and utilities
 use alloy_consensus::{
     transaction::{RlpEcdsaDecodableTx, RlpEcdsaEncodableTx},
-    SignableTransaction, Signed, Transaction, TxLegacy, Typed2718,
+    SignableTransaction, Transaction, TxLegacy, Typed2718,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessList, eip7702::SignedAuthorization};
@@ -18,7 +18,10 @@ use seismic_crypto::{
 };
 use thiserror::Error;
 
-use crate::{transaction::metadata::TxSeismicMetadata, GasPayment};
+use crate::{
+    transaction::{metadata::TxSeismicMetadata, pq_signed::tx_hash},
+    GasPayment, PqSignature, PqSigned,
+};
 
 #[cfg(feature = "serde")]
 use crate::transaction::eip712::{Eip712Error, Eip712Result, TypedDataRequest};
@@ -839,9 +842,9 @@ impl TxSeismic {
 }
 
 #[cfg(feature = "serde")]
-impl From<Signed<TxSeismic>> for TypedDataRequest {
-    fn from(tx: Signed<TxSeismic>) -> Self {
-        TypedDataRequest { data: tx.tx().eip712_to_type_data(), signature: *tx.signature() }
+impl From<PqSigned<TxSeismic>> for TypedDataRequest {
+    fn from(tx: PqSigned<TxSeismic>) -> Self {
+        TypedDataRequest { data: tx.tx().eip712_to_type_data(), signature: tx.signature().clone() }
     }
 }
 
@@ -1016,7 +1019,7 @@ impl Typed2718 for TxSeismic {
     }
 }
 
-impl SignableTransaction<Signature> for TxSeismic {
+impl SignableTransaction<PqSignature> for TxSeismic {
     fn set_chain_id(&mut self, chain_id: ChainId) {
         self.chain_id = chain_id;
     }
@@ -1052,6 +1055,12 @@ impl SignableTransaction<Signature> for TxSeismic {
         } else {
             keccak256(self.encoded_for_signing())
         }
+    }
+}
+
+impl alloy_consensus::transaction::TxHashable<PqSignature> for TxSeismic {
+    fn tx_hash_with_type(&self, signature: &PqSignature, ty: u8) -> alloy_primitives::TxHash {
+        tx_hash(self, signature, ty)
     }
 }
 
@@ -1235,10 +1244,10 @@ mod tests {
     use std::str::FromStr;
 
     use alloy_primitives::{hex, hex::FromHex, Address, FixedBytes, Signature};
-    use k256::ecdsa::SigningKey;
-    use seismic_crypto::pq::TxIoKeypair;
+    use seismic_crypto::pq::{SignatureScheme, TxIoKeypair, TxSignatureScheme, TxSigningKey};
 
     use super::*;
+    use crate::{address_from_public_key, PqSignedTx};
 
     #[test]
     fn test_encode_decode_seismic() {
@@ -1255,35 +1264,30 @@ mod tests {
             authorization_list: vec![],
         };
 
-        let sig = sign_hash(tx.signature_hash().as_slice());
+        let sig = sign_hash(&tx.signature_hash());
 
         let mut buf = vec![];
-        tx.rlp_encode_signed(&sig, &mut buf);
-        let decoded = TxSeismic::rlp_decode_signed(&mut buf.as_slice()).unwrap();
+        tx.clone().into_signed(sig.clone()).eip2718_encode(&mut buf);
+        let decoded = PqSigned::<TxSeismic>::rlp_decode(&mut &buf[1..]).unwrap();
         assert_eq!(decoded, tx.clone().into_signed(sig));
         assert_eq!(decoded.tx().clone(), tx.clone());
-        assert_eq!(decoded.hash(), &tx.tx_hash(&sig));
+        assert_eq!(*decoded.hash(), keccak256(&buf));
+        assert_eq!(decoded.recover_signer().unwrap(), get_signing_address());
     }
 
-    fn get_signing_private_key() -> SigningKey {
-        let private_key_bytes =
-            hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
-        SigningKey::from_bytes(&private_key_bytes.into()).expect("Invalid private key")
+    fn get_signing_private_key() -> TxSigningKey {
+        TxSignatureScheme::signing_key_from_seed(&hex!(
+            "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+        ))
     }
 
     fn get_signing_address() -> Address {
-        Address::from_public_key(get_signing_private_key().verifying_key())
+        address_from_public_key(&TxSignatureScheme::public_key(&get_signing_private_key()))
     }
 
     /// Sign a seismic transaction
-    fn sign_hash(msg: &[u8]) -> Signature {
-        let (signature, recoverid) =
-            get_signing_private_key().sign_prehash_recoverable(msg).expect("Failed to sign");
-        Signature::new(
-            U256::from_be_slice(signature.r().to_bytes().as_ref()),
-            U256::from_be_slice(signature.s().to_bytes().as_ref()),
-            recoverid.is_y_odd(),
-        )
+    fn sign_hash(hash: &B256) -> PqSignature {
+        PqSignature::sign(&get_signing_private_key(), hash)
     }
 
     #[cfg(feature = "serde")]
@@ -1314,11 +1318,11 @@ mod tests {
 
         // signing
         let signature_hash = tx.signature_hash();
-        let sig = sign_hash(signature_hash.as_slice());
+        let sig = sign_hash(&signature_hash);
 
-        assert_eq!(sig.recover_address_from_prehash(&signature_hash).unwrap(), get_signing_address());
+        assert_eq!(sig.recover_signer(&signature_hash).unwrap(), get_signing_address());
 
-        let signed = tx.clone().into_signed(sig);
+        let signed = tx.clone().into_signed(sig.clone());
 
         assert_eq!(signed.tx(), &tx);
         assert_eq!(signed.signature(), &sig);
@@ -1538,8 +1542,8 @@ mod tests {
 
         // The signer legitimately signs the base (empty auth list) transaction.
         let base_hash = base.eip712_signature_hash();
-        let sig = sign_hash(base_hash.as_slice());
-        assert_eq!(sig.recover_address_from_prehash(&base_hash).unwrap(), get_signing_address());
+        let sig = sign_hash(&base_hash);
+        assert_eq!(sig.recover_signer(&base_hash).unwrap(), get_signing_address());
 
         // Attacker appends an authorization tuple (the griefing mutation).
         let auth = Authorization {
@@ -1554,11 +1558,8 @@ mod tests {
         // The auth list is now bound into the signing hash, so it changed...
         let tampered_hash = tampered.eip712_signature_hash();
         assert_ne!(base_hash, tampered_hash);
-        // ...and the original signature no longer recovers the signer.
-        assert_ne!(
-            sig.recover_address_from_prehash(&tampered_hash).unwrap(),
-            get_signing_address()
-        );
+        // ...and the original signature no longer verifies.
+        assert!(sig.recover_signer(&tampered_hash).is_err());
     }
 
     #[cfg(feature = "serde")]
@@ -1586,14 +1587,12 @@ mod tests {
             for gas_payment in selectors {
                 tx.gas_payment = gas_payment;
                 let hash = tx.signature_hash();
-                let signature = sign_hash(hash.as_slice());
-                assert_eq!(
-                    signature.recover_address_from_prehash(&hash).unwrap(),
-                    get_signing_address()
-                );
+                let signature = sign_hash(&hash);
+                assert_eq!(signature.recover_signer(&hash).unwrap(), get_signing_address());
+                let signed = tx.clone().into_signed(signature.clone());
                 let mut bytes = Vec::new();
-                tx.rlp_encode_signed(&signature, &mut bytes);
-                assert_eq!(TxSeismic::rlp_decode_signed(&mut bytes.as_slice()).unwrap().tx(), &tx);
+                signed.eip2718_encode(&mut bytes);
+                assert_eq!(PqSigned::<TxSeismic>::rlp_decode(&mut &bytes[1..]).unwrap().tx(), &tx);
                 let typed = tx.eip712_to_type_data();
                 assert_eq!(TxSeismic::eip712_decode(&typed).unwrap(), tx);
                 let json = serde_json::to_value(&tx).unwrap();
@@ -1604,11 +1603,8 @@ mod tests {
                 } else {
                     GasPayment::Auto
                 };
-                assert_ne!(
-                    signature.recover_address_from_prehash(&tampered.signature_hash()).unwrap(),
-                    get_signing_address()
-                );
-                assert_ne!(tx.tx_hash(&signature), tampered.tx_hash(&signature));
+                assert!(signature.recover_signer(&tampered.signature_hash()).is_err());
+                assert_ne!(signed.hash(), tampered.into_signed(signature).hash());
                 hashes.push(hash);
             }
             assert_ne!(hashes[0], hashes[1]);
