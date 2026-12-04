@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, Bytes, ChainId, TxKind, U256};
 use alloy_rlp::Encodable;
-use seismic_crypto::secp256k1::{PublicKey, SecretKey};
+use seismic_crypto::pq::{SharedSecret, TxDecapsulationKey};
 
 use super::seismic::TxSeismicElements;
 
@@ -67,7 +67,7 @@ impl TxSeismicMetadata {
     /// TEE-side encryption of a signed-read result using the response traffic key
     pub fn encrypt_response(
         &self,
-        secret_key: &SecretKey,
+        secret_key: &TxDecapsulationKey,
         plaintext: &Bytes,
     ) -> Result<Bytes, anyhow::Error> {
         self.seismic_elements.encrypt_response(secret_key, plaintext, self)
@@ -76,34 +76,32 @@ impl TxSeismicMetadata {
     /// TEE-side decryption of request calldata using the request traffic key
     pub fn decrypt_request(
         &self,
-        secret_key: &SecretKey,
+        secret_key: &TxDecapsulationKey,
         ciphertext: &Bytes,
     ) -> Result<Vec<u8>, anyhow::Error> {
         self.seismic_elements.decrypt_request(secret_key, ciphertext, self)
     }
 
-    /// client-side encrypt: takes TEE public key and provider secret key
+    /// client-side encrypt: takes the secret encapsulated to the TEE's tx-io key
     /// This is the method that should be used when encrypting transaction calldata
     /// from the client side (before sending to the network)
     pub fn client_encrypt(
         &self,
         plaintext: &Bytes,
-        network_pk: &PublicKey,
-        client_sk: &SecretKey,
+        shared_secret: &SharedSecret,
     ) -> Result<Bytes, anyhow::Error> {
-        self.seismic_elements.client_encrypt(plaintext, network_pk, client_sk, self)
+        self.seismic_elements.client_encrypt(plaintext, shared_secret, self)
     }
 
-    /// client-side decrypt: takes TEE public key and provider secret key
+    /// client-side decrypt: takes the secret encapsulated to the TEE's tx-io key
     /// This is the method that should be used when decrypting transaction calldata
     /// from the client side (after receiving from thenetwork)
     pub fn client_decrypt(
         &self,
         ciphertext: &Bytes,
-        network_pk: &PublicKey,
-        client_sk: &SecretKey,
+        shared_secret: &SharedSecret,
     ) -> Result<Bytes, anyhow::Error> {
-        self.seismic_elements.client_decrypt(ciphertext, network_pk, client_sk, self)
+        self.seismic_elements.client_decrypt(ciphertext, shared_secret, self)
     }
 
     #[cfg(test)]
