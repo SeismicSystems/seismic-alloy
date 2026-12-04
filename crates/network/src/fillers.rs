@@ -7,9 +7,10 @@ use crate::{seismic_network::SeismicNetwork, wallet::SeismicWallet};
 use alloy_consensus::BlockHeader;
 use alloy_network::{eip2718::Encodable2718, BlockResponse, Network, TransactionBuilder};
 use alloy_network_primitives::HeaderResponse;
-use alloy_primitives::{Bytes, U256};
+use alloy_primitives::{Bytes, B256, U256};
 use alloy_provider::{
     fillers::{FillerControlFlow, GasFillable, TxFiller},
+    utils::Eip1559Estimation,
     Provider, SendableTx,
 };
 use alloy_rpc_client::RpcClient;
@@ -17,7 +18,7 @@ use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_transport::{TransportErrorKind, TransportResult};
 use seismic_alloy_consensus::{InputDecryptionElements, TxSeismicElements};
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
-use seismic_crypto::pq::SharedSecret;
+use seismic_crypto::pq::{SharedSecret, SignatureScheme, TxSignatureScheme};
 
 pub use alloy_provider::fillers::GasFiller;
 
@@ -92,6 +93,24 @@ where
     }
 }
 
+/// Inputs for a signed gas simulation, collected before the write input is encrypted.
+#[doc(hidden)]
+pub struct SignedEstimate {
+    block_hash: B256,
+    block_number: u64,
+    base_fee: u64,
+    client: RpcClient,
+    plaintext: Bytes,
+}
+
+impl core::fmt::Debug for SignedEstimate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignedEstimate")
+            .field("block_number", &self.block_number)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<N: SeismicNetwork> TxFiller<N> for SeismicGasFiller<N>
 where
     <N as Network>::TransactionRequest: AsRef<SeismicTransactionRequest>
@@ -99,10 +118,7 @@ where
         + InputDecryptionElements,
     <N as Network>::UnsignedTx: Send + Sync,
 {
-    // (Option<GasFillable>, Option<(u128, u64, RpcClient)>)
-    // First: gas values already determined (no estimation needed)
-    // Second: (gas_price, block_gas_limit, rpc_client) for signed estimation in fill()
-    type Fillable = (Option<GasFillable>, Option<(u128, u64, RpcClient, Option<Bytes>)>);
+    type Fillable = (GasFillable, Option<SignedEstimate>);
 
     fn status(&self, tx: &<N as Network>::TransactionRequest) -> FillerControlFlow {
         if needs_access_list::<N>(tx) {
@@ -136,42 +152,67 @@ where
     where
         P: Provider<N>,
     {
-        if self.wallet.is_some() {
-            // Seismic transactions cannot be CREATE transactions
-            let seismic_tx: &SeismicTransactionRequest = tx.as_ref();
-            if seismic_tx.is_seismic() && tx.to().is_none() {
-                return Err(TransportErrorKind::custom_str(
-                    "Seismic transactions cannot be CREATE transactions (no `to` address). Deploy contracts with regular transactions."
-                ).into());
-            }
-
-            // Fetch gas_price if not set
+        if self.wallet.is_none() {
+            return Ok((GasFiller::prepare(&self.inner, provider, tx).await?, None));
+        }
+        let request: &SeismicTransactionRequest = tx.as_ref();
+        if request.is_seismic() && tx.to().is_none() {
+            return Err(TransportErrorKind::custom_str(
+                "Deploy contracts with a transparent transaction",
+            )
+            .into());
+        }
+        let (gas_limit, pending) = if let Some(limit) = tx.gas_limit() {
+            (limit, None)
+        } else {
+            let url = self.rpc_url.clone().ok_or_else(|| {
+                TransportErrorKind::custom_str("RPC URL required for signed estimation")
+            })?;
+            let latest = provider
+                .get_block_by_number(BlockNumberOrTag::Latest)
+                .await?
+                .ok_or_else(|| TransportErrorKind::custom_str("Failed to fetch latest block"))?;
+            let header = latest.header();
+            (
+                header.gas_limit(),
+                Some(SignedEstimate {
+                    client: RpcClient::new_http(url),
+                    plaintext: N::get_request_input(tx).cloned().unwrap_or_default(),
+                    block_hash: header.hash(),
+                    block_number: header.number(),
+                    base_fee: header.base_fee_per_gas().unwrap_or_default(),
+                }),
+            )
+        };
+        let fees = if !request.is_seismic() &&
+            (request.inner.transaction_type == Some(2) ||
+                tx.max_fee_per_gas().is_some() ||
+                tx.max_priority_fee_per_gas().is_some())
+        {
+            let estimate = match (tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()) {
+                (Some(max_fee_per_gas), Some(max_priority_fee_per_gas)) => {
+                    Eip1559Estimation { max_fee_per_gas, max_priority_fee_per_gas }
+                }
+                (max, tip) => {
+                    let network = provider.estimate_eip1559_fees().await?;
+                    let max_fee_per_gas =
+                        max.unwrap_or(network.max_fee_per_gas.max(tip.unwrap_or_default()));
+                    Eip1559Estimation {
+                        max_fee_per_gas,
+                        max_priority_fee_per_gas: tip
+                            .unwrap_or(network.max_priority_fee_per_gas.min(max_fee_per_gas)),
+                    }
+                }
+            };
+            GasFillable::Eip1559 { gas_limit, estimate }
+        } else {
             let gas_price = match tx.gas_price() {
                 Some(price) => price,
                 None => provider.get_gas_price().await?,
             };
-
-            if let Some(limit) = tx.gas_limit() {
-                Ok((Some(GasFillable::Legacy { gas_limit: limit, gas_price }), None))
-            } else {
-                // Defer estimation to fill() where we sign the tx before sending.
-                let rpc_url = self.rpc_url.as_ref().ok_or_else(|| {
-                    TransportErrorKind::custom_str("RPC URL required for seismic gas estimation")
-                })?;
-                let client = RpcClient::new_http(rpc_url.clone());
-                let latest_block =
-                    provider.get_block_by_number(BlockNumberOrTag::Latest).await?.ok_or_else(
-                        || TransportErrorKind::custom_str("Failed to fetch latest block"),
-                    )?;
-                let block_gas_limit = latest_block.header().gas_limit();
-                // `prepare` runs before the elements filler encrypts, so this is plaintext.
-                let plaintext = N::get_request_input(tx).cloned();
-                Ok((None, Some((gas_price, block_gas_limit, client, plaintext))))
-            }
-        } else {
-            // No wallet — fall back to standard unsigned GasFiller
-            Ok((Some(GasFiller::prepare(&self.inner, provider, tx).await?), None))
-        }
+            GasFillable::Legacy { gas_limit, gas_price }
+        };
+        Ok((fees, pending))
     }
 
     async fn fill(
@@ -179,7 +220,7 @@ where
         fillable: Self::Fillable,
         mut tx: SendableTx<N>,
     ) -> TransportResult<SendableTx<N>> {
-        let (immediate_fill, deferred_estimate) = fillable;
+        let (mut fees, pending) = fillable;
 
         if let Some(builder) = tx.as_mut_builder() {
             if needs_access_list::<N>(builder) {
@@ -187,9 +228,18 @@ where
             }
         }
 
-        if let Some(gas_fillable) = immediate_fill {
-            GasFiller::fill(&self.inner, gas_fillable, tx).await
-        } else if let Some((gas_price, block_gas_limit, client, plaintext)) = deferred_estimate {
+        if let Some(SignedEstimate { block_hash, block_number, base_fee, client, plaintext }) =
+            pending
+        {
+            let (block_gas_limit, gas_price) = match &fees {
+                GasFillable::Legacy { gas_limit, gas_price } => (*gas_limit, *gas_price),
+                GasFillable::Eip1559 { gas_limit, estimate } => (
+                    *gas_limit,
+                    estimate.max_fee_per_gas.min(
+                        u128::from(base_fee).saturating_add(estimate.max_priority_fee_per_gas),
+                    ),
+                ),
+            };
             let wallet = self.wallet.as_ref().ok_or_else(|| {
                 TransportErrorKind::custom_str("Wallet required for seismic gas estimation")
             })?;
@@ -211,38 +261,39 @@ where
             // Nodes require a signed simulation to declare `signed_read = true`, and that flag
             // is bound into the AEAD's AAD, so the twin needs its own elements and its own
             // ciphertext. A fresh encryption nonce keeps it off the write's (key, nonce) pair.
-            let seismic_estimate: &SeismicTransactionRequest = tx_for_estimate.as_ref();
-            if seismic_estimate.is_seismic() {
+            {
                 let (encapsulated_key, shared_secret) =
                     self.encryption.as_ref().ok_or_else(|| {
                         TransportErrorKind::custom_str(
-                            "Encryption keys required to build the signed-read gas estimate",
+                            "Encryption keys required for signed gas estimation",
                         )
                     })?;
-                let plaintext = plaintext.ok_or_else(|| {
-                    TransportErrorKind::custom_str("Missing calldata for seismic gas estimation")
-                })?;
-
-                let elements = seismic_estimate
-                    .seismic_elements
-                    .clone()
-                    .unwrap_or_default()
-                    .with_encapsulated_key(encapsulated_key.clone())
-                    .with_signed_read(true)
-                    .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce());
-
-                let estimate_builder: &mut SeismicTransactionRequest = tx_for_estimate.as_mut();
-                estimate_builder.set_seismic_elements(elements);
-
+                let estimate: &mut SeismicTransactionRequest = tx_for_estimate.as_mut();
+                let elements = estimate.seismic_elements.clone().unwrap_or_else(|| {
+                    TxSeismicElements::default()
+                        .with_recent_block_hash(block_hash)
+                        .with_expires_at_block(block_number.saturating_add(BLOCKS_WINDOW))
+                });
+                estimate.inner.transaction_type = Some(seismic_alloy_consensus::SEISMIC_TX_TYPE_ID);
+                estimate.inner.max_fee_per_gas = None;
+                estimate.inner.max_priority_fee_per_gas = None;
+                estimate.inner.access_list = None;
+                estimate.set_seismic_elements(
+                    elements
+                        .with_encapsulated_key(encapsulated_key.clone())
+                        .with_signed_read(true)
+                        .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce()),
+                );
                 let sender = tx_for_estimate.from().ok_or_else(|| {
                     TransportErrorKind::custom_str("Sender required for seismic gas estimation")
                 })?;
                 let metadata = tx_for_estimate.metadata(sender).map_err(|e| {
                     TransportErrorKind::custom_str(&format!("Error creating metadata: {:?}", e))
                 })?;
-                let encrypted = metadata.client_encrypt(&plaintext, shared_secret).map_err(|e| {
-                    TransportErrorKind::custom_str(&format!("Error encrypting input: {:?}", e))
-                })?;
+                let encrypted =
+                    metadata.client_encrypt(&plaintext, shared_secret).map_err(|e| {
+                        TransportErrorKind::custom_str(&format!("Error encrypting input: {:?}", e))
+                    })?;
                 N::set_request_input(&mut tx_for_estimate, encrypted).map_err(|_| {
                     TransportErrorKind::custom_str("Error setting encrypted estimate input")
                 })?;
@@ -259,27 +310,48 @@ where
                 .try_into()
                 .map_err(|_| TransportErrorKind::custom_str("Gas estimate exceeds u64::MAX"))?;
 
-            let gas_fillable = GasFillable::Legacy { gas_limit, gas_price };
-            GasFiller::fill(&self.inner, gas_fillable, tx).await
-        } else {
-            Err(TransportErrorKind::custom_str(
-                "Invalid fillable state: neither immediate nor deferred gas estimation available",
-            )
-            .into())
+            if let Some(builder) = tx.as_mut_builder() {
+                let request: &SeismicTransactionRequest = builder.as_ref();
+                let data = N::get_request_input(builder).map_or(&[][..], |b| b.as_ref());
+                // The RPC executes the plaintext estimate. Budget the extra intrinsic cost of
+                // the final ciphertext as well as its Prague floor, including floor-bound calls.
+                let limit = if request.is_seismic() {
+                    let (initial, floor) = wire_gas(data, builder.to().is_none());
+                    let (plain_initial, _) = wire_gas(&plaintext, builder.to().is_none());
+                    gas_limit.saturating_add(initial.saturating_sub(plain_initial)).max(floor)
+                } else {
+                    // Seismic ignores access lists for both intrinsic gas and storage warming.
+                    gas_limit
+                };
+                match &mut fees {
+                    GasFillable::Legacy { gas_limit, .. } |
+                    GasFillable::Eip1559 { gas_limit, .. } => *gas_limit = limit,
+                }
+            }
         }
+        GasFiller::fill(&self.inner, fees, tx).await
     }
+}
+
+/// Intrinsic and floor cost of the signed wire input under Seismic's Prague rules.
+fn wire_gas(data: &[u8], create: bool) -> (u64, u64) {
+    let signature =
+        16 * (TxSignatureScheme::PUBLIC_KEY_LEN + TxSignatureScheme::SIGNATURE_LEN) as u64;
+    let tokens: u64 = data.iter().map(|&byte| if byte == 0 { 1 } else { 4 }).sum();
+    let base = if create { 53_000 + 2 * (data.len() as u64).div_ceil(32) } else { 21_000 };
+    (base + 4 * tokens + signature, 21_000 + 10 * tokens + signature)
 }
 
 /// Default number of blocks to add to current block for transaction expiration
 pub const BLOCKS_WINDOW: u64 = 100;
 
 /// Generates seismic elements and encrypts transaction input.
-/// Generates one provider keypair for the client that is reused for all transactions.
+/// Encapsulates one secret to the TEE public key that is reused for all transactions.
 /// This combines element generation and encryption into a single filler
 /// to avoid the complexity of sharing provider state between separate fillers.
 #[derive(Clone, Debug)]
 pub struct SeismicElementsFiller {
-    /// Encapsulated key produced against the TEE public key at provider creation; every
+    /// `shared_secret` encapsulated to the TEE public key (once, at client creation); every
     /// transaction carries it
     encapsulated_key: Bytes,
     /// Custom blocks window for transaction expiration (overrides BLOCKS_WINDOW)
@@ -358,17 +430,10 @@ where
                 return FillerControlFlow::Ready;
             }
 
-            let has_input = N::get_request_input(tx).map_or(false, |i| !i.is_empty());
-
-            if has_input {
-                if self.is_encrypted(seismic_tx) {
-                    FillerControlFlow::Finished
-                } else {
-                    FillerControlFlow::Ready
-                }
-            } else {
-                // Empty input, nothing to encrypt
+            if self.is_encrypted(seismic_tx) {
                 FillerControlFlow::Finished
+            } else {
+                FillerControlFlow::Ready
             }
         } else {
             FillerControlFlow::Finished
@@ -397,7 +462,7 @@ where
             return Ok(None);
         }
 
-        // If this is not a seismic tx or has no input, skip
+        // Only Seismic transactions carry encryption metadata.
         if !seismic_tx.is_seismic() {
             return Ok(None);
         }
@@ -409,14 +474,8 @@ where
             ).into());
         }
 
-        // Get plaintext input - if empty, no encryption needed
-        let Some(plaintext) = N::get_request_input(tx) else {
-            return Ok(None);
-        };
-        if plaintext.is_empty() {
-            return Ok(None);
-        }
-        let plaintext = plaintext.clone();
+        // Empty-input reads still need a real response key and freshness metadata.
+        let plaintext = N::get_request_input(tx).cloned().unwrap_or_default();
 
         // Extract user-provided overrides from partial elements (if any)
         let partial = seismic_tx.seismic_elements.as_ref();
@@ -502,5 +561,61 @@ where
                 .map_err(|_| TransportErrorKind::custom_str("Error setting encrypted input"))?;
         }
         Ok(tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{foundry::SeismicFoundry, wallet::PqSigner, SeismicReth};
+    use alloy_primitives::Address;
+
+    /// Runs a plain request through the gas filler and returns the type it builds as.
+    fn filled_tx_type<N: SeismicNetwork>(
+        request: SeismicTransactionRequest,
+        fees: GasFillable,
+    ) -> u8
+    where
+        N::TransactionRequest: AsRef<SeismicTransactionRequest>
+            + AsMut<SeismicTransactionRequest>
+            + From<SeismicTransactionRequest>
+            + InputDecryptionElements,
+        N::UnsignedTx: Send + Sync,
+    {
+        let signer = PqSigner::from_seed(&[1; 32]);
+        let filler = SeismicGasFiller::<N>::new(
+            "http://localhost:8545".parse().unwrap(),
+            SeismicWallet::new(signer),
+        );
+        let request: N::TransactionRequest = request.into();
+        assert!(filler.status(&request).is_ready());
+
+        let filled =
+            futures::executor::block_on(filler.fill((fees, None), SendableTx::Builder(request)))
+                .unwrap();
+        let SendableTx::Builder(request) = filled else { panic!("expected a builder") };
+        assert!(filler.status(&request).is_finished());
+        request.output_tx_type().into()
+    }
+
+    #[test]
+    fn plain_requests_never_build_legacy_transactions() {
+        let request = || {
+            let mut request = SeismicTransactionRequest::default().to(Address::ZERO);
+            request.inner.nonce = Some(0);
+            request.inner.chain_id = Some(31337);
+            request
+        };
+        let legacy_fees = || GasFillable::Legacy { gas_limit: 100_000, gas_price: 1 };
+
+        // Priced by the filler.
+        assert_eq!(filled_tx_type::<SeismicReth>(request(), legacy_fees()), 1);
+        assert_eq!(filled_tx_type::<SeismicFoundry>(request(), legacy_fees()), 1);
+
+        // Fully priced by the caller as a legacy transaction.
+        let mut priced = request();
+        priced.inner.gas_price = Some(1);
+        priced.inner.gas = Some(100_000);
+        assert_eq!(filled_tx_type::<SeismicReth>(priced, legacy_fees()), 1);
     }
 }
