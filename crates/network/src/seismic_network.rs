@@ -66,7 +66,7 @@ impl SeismicNetwork for SeismicReth {
         req.set_seismic_elements(seismic_elements);
     }
     fn get_seismic_elements(req: &Self::TransactionRequest) -> Option<TxSeismicElements> {
-        req.seismic_elements
+        req.seismic_elements.clone()
     }
     fn get_request_input(req: &Self::TransactionRequest) -> Option<&Bytes> {
         req.inner.input.input()
@@ -170,7 +170,7 @@ impl SeismicNetwork for SeismicFoundry {
         req.set_seismic_elements(seismic_elements);
     }
     fn get_seismic_elements(req: &Self::TransactionRequest) -> Option<TxSeismicElements> {
-        req.seismic_elements
+        req.seismic_elements.clone()
     }
     fn get_request_input(req: &Self::TransactionRequest) -> Option<&Bytes> {
         req.input()
