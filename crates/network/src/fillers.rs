@@ -320,6 +320,7 @@ where
                     let (plain_initial, _) = wire_gas(&plaintext, builder.to().is_none());
                     gas_limit.saturating_add(initial.saturating_sub(plain_initial)).max(floor)
                 } else {
+                    // Seismic ignores access lists for both intrinsic gas and storage warming.
                     gas_limit
                 };
                 match &mut fees {
