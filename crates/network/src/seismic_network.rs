@@ -1,6 +1,6 @@
 //! A trait for networks that support seismic elements.
 use crate::{foundry::SeismicFoundry, reth::SeismicReth, wallet::SeismicWallet};
-use alloy_consensus::{SignableTransaction, Transaction, TxEip4844, TypedTransaction};
+use alloy_consensus::{SignableTransaction, Transaction, TypedTransaction};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, Bytes};
 use alloy_provider::fillers::RecommendedFillers;
@@ -93,10 +93,6 @@ impl SeismicNetwork for SeismicReth {
         tx: Self::UnsignedTx,
     ) -> Result<Self::TxEnvelope, alloy_signer::Error> {
         match tx {
-            Self::UnsignedTx::Legacy(mut t) => {
-                let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
-                Ok(t.into_signed(sig).into())
-            }
             Self::UnsignedTx::Eip2930(mut t) => {
                 let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                 Ok(t.into_signed(sig).into())
@@ -105,18 +101,15 @@ impl SeismicNetwork for SeismicReth {
                 let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                 Ok(t.into_signed(sig).into())
             }
-            Self::UnsignedTx::Eip4844(mut t) => {
+            Self::UnsignedTx::Seismic(mut t)
+                if seismic_alloy_consensus::supports_pq_signature(&t) =>
+            {
                 let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                 Ok(t.into_signed(sig).into())
             }
-            Self::UnsignedTx::Eip7702(mut t) => {
-                let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
-                Ok(t.into_signed(sig).into())
-            }
-            Self::UnsignedTx::Seismic(mut t) => {
-                let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
-                Ok(t.into_signed(sig).into())
-            }
+            _ => Err(alloy_signer::Error::other(
+                "Unsupported PQ transaction type or authorization list",
+            )),
         }
     }
 
@@ -202,10 +195,6 @@ impl SeismicNetwork for SeismicFoundry {
         match tx {
             Self::UnsignedTx::Ethereum(t) => {
                 let signed: SeismicTxEnvelope = match t {
-                    TypedTransaction::Legacy(mut t) => {
-                        let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
-                        t.into_signed(sig).into()
-                    }
                     TypedTransaction::Eip2930(mut t) => {
                         let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                         t.into_signed(sig).into()
@@ -214,25 +203,22 @@ impl SeismicNetwork for SeismicFoundry {
                         let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                         t.into_signed(sig).into()
                     }
-                    TypedTransaction::Eip4844(t) => {
-                        let mut t = TxEip4844::from(t);
-                        let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
-                        t.into_signed(sig).into()
-                    }
-                    TypedTransaction::Eip7702(mut t) => {
-                        let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
-                        t.into_signed(sig).into()
-                    }
+                    _ => return Err(alloy_signer::Error::other("Unsupported PQ transaction type")),
                 };
                 Ok(signed.into())
             }
             Self::UnsignedTx::Unknown(_) => {
                 return Err(alloy_signer::Error::other("Cannot sign unknown transaction type"));
             }
-            Self::UnsignedTx::Seismic(mut t) => {
+            Self::UnsignedTx::Seismic(mut t)
+                if seismic_alloy_consensus::supports_pq_signature(&t) =>
+            {
                 let sig = wallet.sign_transaction_inner(sender, &mut t).await?;
                 Ok(t.into_signed(sig).into())
             }
+            _ => Err(alloy_signer::Error::other(
+                "Unsupported PQ transaction type or authorization list",
+            )),
         }
     }
 
