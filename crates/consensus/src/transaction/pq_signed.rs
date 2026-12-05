@@ -23,7 +23,8 @@ use alloy_consensus::{
 use alloy_eips::eip2718::LEGACY_TX_TYPE_ID;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxHash, B256, U256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Header};
-use seismic_crypto::pq::{SignatureScheme, TxSignatureScheme, TxSigningKey};
+use seismic_crypto::pq::{MlDsa65, SignatureScheme};
+type MlDsa65SigningKey = <MlDsa65 as SignatureScheme>::SigningKey;
 
 /// Wire RLP scheme identifier for ML-DSA-65 (FIPS 204) transaction signatures.
 pub const ML_DSA_65_SCHEME_ID: u8 = 0x01;
@@ -34,7 +35,7 @@ pub const ML_DSA_65_SCHEME_NAME: &str = "ml-dsa-65";
 /// Additional intrinsic gas charged for an ML-DSA-65 transaction signature
 /// (`(PUBLIC_KEY_LEN + SIGNATURE_LEN) * 16 = 84_176`).
 pub const ML_DSA_65_SIGNATURE_GAS: u64 =
-    (TxSignatureScheme::PUBLIC_KEY_LEN + TxSignatureScheme::SIGNATURE_LEN) as u64 * 16;
+    (MlDsa65::PUBLIC_KEY_LEN + MlDsa65::SIGNATURE_LEN) as u64 * 16;
 
 /// A post-quantum (ML-DSA-65) transaction signature together with the public key that made it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -47,9 +48,9 @@ pub struct PqSignature {
 
 impl PqSignature {
     /// Public-key byte width in the active chain format.
-    pub const PUBLIC_KEY_LEN: usize = TxSignatureScheme::PUBLIC_KEY_LEN;
+    pub const PUBLIC_KEY_LEN: usize = MlDsa65::PUBLIC_KEY_LEN;
     /// Signature byte width in the active chain format.
-    pub const SIGNATURE_LEN: usize = TxSignatureScheme::SIGNATURE_LEN;
+    pub const SIGNATURE_LEN: usize = MlDsa65::SIGNATURE_LEN;
 
     /// Wraps an encoded public key and signature without checking them.
     pub const fn new(public_key: Bytes, signature: Bytes) -> Self {
@@ -58,15 +59,15 @@ impl PqSignature {
 
     /// Checks the raw wire widths before using the signature at a non-RLP boundary.
     pub fn has_valid_lengths(&self) -> bool {
-        self.public_key.len() == TxSignatureScheme::PUBLIC_KEY_LEN &&
-            self.signature.len() == TxSignatureScheme::SIGNATURE_LEN
+        self.public_key.len() == MlDsa65::PUBLIC_KEY_LEN &&
+            self.signature.len() == MlDsa65::SIGNATURE_LEN
     }
 
     /// Signs `prehash` with `signing_key`.
-    pub fn sign(signing_key: &TxSigningKey, prehash: &B256) -> Self {
+    pub fn sign(signing_key: &MlDsa65SigningKey, prehash: &B256) -> Self {
         Self {
-            public_key: TxSignatureScheme::public_key(signing_key).into(),
-            signature: TxSignatureScheme::sign(signing_key, prehash.as_slice()).into(),
+            public_key: MlDsa65::public_key(signing_key).into(),
+            signature: MlDsa65::sign(signing_key, prehash.as_slice()).into(),
         }
     }
 
@@ -88,7 +89,7 @@ impl PqSignature {
 
     /// Verifies the signature over `prehash` and returns the signer's address.
     pub fn recover_signer(&self, prehash: &B256) -> Result<Address, RecoveryError> {
-        if TxSignatureScheme::verify(&self.public_key, prehash.as_slice(), &self.signature) {
+        if MlDsa65::verify(&self.public_key, prehash.as_slice(), &self.signature) {
             Ok(self.signer())
         } else {
             Err(RecoveryError::new())
@@ -114,10 +115,10 @@ impl PqSignature {
     pub fn rlp_decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let public_key = Bytes::decode(buf)?;
         let signature = Bytes::decode(buf)?;
-        if public_key.len() != TxSignatureScheme::PUBLIC_KEY_LEN {
+        if public_key.len() != MlDsa65::PUBLIC_KEY_LEN {
             return Err(alloy_rlp::Error::Custom("invalid public key length"));
         }
-        if signature.len() != TxSignatureScheme::SIGNATURE_LEN {
+        if signature.len() != MlDsa65::SIGNATURE_LEN {
             return Err(alloy_rlp::Error::Custom("invalid signature length"));
         }
         Ok(Self { public_key, signature })
@@ -127,8 +128,8 @@ impl PqSignature {
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for PqSignature {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let mut public_key = vec![0u8; TxSignatureScheme::PUBLIC_KEY_LEN];
-        let mut signature = vec![0u8; TxSignatureScheme::SIGNATURE_LEN];
+        let mut public_key = vec![0u8; MlDsa65::PUBLIC_KEY_LEN];
+        let mut signature = vec![0u8; MlDsa65::SIGNATURE_LEN];
         u.fill_buffer(&mut public_key)?;
         u.fill_buffer(&mut signature)?;
         Ok(Self::new(public_key.into(), signature.into()))
@@ -215,7 +216,7 @@ impl SeismicSignature {
     }
 
     /// Signs `prehash` with an ML-DSA-65 `signing_key`.
-    pub fn ml_dsa65_sign(signing_key: &TxSigningKey, prehash: &B256) -> Self {
+    pub fn ml_dsa65_sign(signing_key: &MlDsa65SigningKey, prehash: &B256) -> Self {
         Self::MlDsa65(PqSignature::sign(signing_key, prehash))
     }
 
@@ -380,6 +381,14 @@ mod serde_seismic_signature {
             #[serde(rename = "signatureScheme")]
             signature_scheme: String,
         },
+        PartialPublicKey {
+            #[serde(rename = "pqPublicKey")]
+            _field: serde::de::IgnoredAny,
+        },
+        PartialSignature {
+            #[serde(rename = "pqSignature")]
+            _field: serde::de::IgnoredAny,
+        },
         Ecdsa(Signature),
     }
 
@@ -387,6 +396,13 @@ mod serde_seismic_signature {
     enum BinaryRepr {
         Ecdsa(Signature),
         MlDsa65(PqSignature),
+    }
+
+    fn decoded_pq<E: serde::de::Error>(pq: PqSignature) -> Result<SeismicSignature, E> {
+        if !pq.has_valid_lengths() {
+            return Err(E::custom("invalid ML-DSA-65 public key or signature width"));
+        }
+        Ok(SeismicSignature::MlDsa65(pq))
     }
 
     impl Serialize for SeismicSignature {
@@ -429,7 +445,7 @@ mod serde_seismic_signature {
             if !deserializer.is_human_readable() {
                 return match BinaryRepr::deserialize(deserializer)? {
                     BinaryRepr::Ecdsa(sig) => Ok(Self::Ecdsa(sig)),
-                    BinaryRepr::MlDsa65(pq) => Ok(Self::MlDsa65(pq)),
+                    BinaryRepr::MlDsa65(pq) => decoded_pq(pq),
                 };
             }
             match HumanReadableDe::deserialize(deserializer)? {
@@ -441,7 +457,7 @@ mod serde_seismic_signature {
                             )));
                         }
                     }
-                    Ok(Self::MlDsa65(PqSignature::new(public_key, signature)))
+                    decoded_pq(PqSignature::new(public_key, signature))
                 }
                 HumanReadableDe::SchemeOnly { signature_scheme } => {
                     if signature_scheme == ML_DSA_65_SCHEME_NAME {
@@ -453,6 +469,10 @@ mod serde_seismic_signature {
                             "unsupported signatureScheme: {signature_scheme}"
                         )))
                     }
+                }
+                HumanReadableDe::PartialPublicKey { .. } |
+                HumanReadableDe::PartialSignature { .. } => {
+                    Err(serde::de::Error::custom("incomplete PQ signature"))
                 }
                 HumanReadableDe::Ecdsa(sig) => Ok(Self::Ecdsa(sig)),
             }
@@ -781,8 +801,8 @@ mod tests {
     use alloy_primitives::hex;
     use k256::ecdsa::SigningKey;
 
-    fn pq_signing_key() -> TxSigningKey {
-        TxSignatureScheme::signing_key_from_seed(&[1u8; 32])
+    fn pq_signing_key() -> MlDsa65SigningKey {
+        MlDsa65::signing_key_from_seed(&[1u8; 32])
     }
 
     fn ecdsa_signing_key() -> SigningKey {
@@ -843,7 +863,7 @@ mod tests {
         assert_eq!(decoded, signed);
         assert_eq!(decoded.hash(), signed.hash());
 
-        let expected = address_from_public_key(&TxSignatureScheme::public_key(&pq_signing_key()));
+        let expected = address_from_public_key(&MlDsa65::public_key(&pq_signing_key()));
         assert_eq!(decoded.recover_signer().unwrap(), expected);
     }
 
@@ -1018,7 +1038,7 @@ mod tests {
 
         // The supported shapes still recover: ML-DSA-65 without an authorization list, and
         // ECDSA with one.
-        let pq_address = address_from_public_key(&TxSignatureScheme::public_key(&pq_signing_key()));
+        let pq_address = address_from_public_key(&MlDsa65::public_key(&pq_signing_key()));
         let pq_ok = pq_signed(sample_seismic());
         assert_eq!(pq_ok.recover_signer().unwrap(), pq_address);
         assert_eq!(pq_ok.recover_signer_unchecked().unwrap(), pq_address);
@@ -1174,9 +1194,9 @@ mod tests {
             .recover_signer()
             .is_err());
 
-        let other_key = TxSignatureScheme::signing_key_from_seed(&[2u8; 32]);
+        let other_key = MlDsa65::signing_key_from_seed(&[2u8; 32]);
         let forged = SeismicSignature::MlDsa65(PqSignature::new(
-            TxSignatureScheme::public_key(&other_key).into(),
+            MlDsa65::public_key(&other_key).into(),
             sig.as_ml_dsa65().unwrap().signature().clone(),
         ));
         assert!(SignableTransaction::<SeismicSignature>::into_signed(tx, forged)
@@ -1324,5 +1344,20 @@ mod tests {
         let pq_sig_bin = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &B256::ZERO);
         let pq_bin = bincode::serialize(&pq_sig_bin).unwrap();
         assert_eq!(bincode::deserialize::<SeismicSignature>(&pq_bin).unwrap(), pq_sig_bin);
+        for field in ["pqPublicKey", "pqSignature"] {
+            let mut mixed = serde_json::to_value(&ecdsa_sig).unwrap();
+            mixed[field] = serde_json::json!("0x01");
+            assert!(serde_json::from_value::<SeismicSignature>(mixed).is_err());
+        }
+        let bad = SeismicSignature::MlDsa65(PqSignature::new(
+            Bytes::from_static(&[1]),
+            Bytes::from_static(&[2]),
+        ));
+        assert!(
+            bincode::deserialize::<SeismicSignature>(&bincode::serialize(&bad).unwrap()).is_err()
+        );
+        assert!(
+            serde_json::from_value::<SeismicSignature>(serde_json::to_value(bad).unwrap()).is_err()
+        );
     }
 }
