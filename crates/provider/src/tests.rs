@@ -45,7 +45,7 @@ use alloy_node_bindings::{Anvil, AnvilInstance};
 use alloy_primitives::{address, hex, keccak256, Address, Bytes, FixedBytes, TxKind, B256, U256};
 use alloy_provider::{ext::AnvilApi, fillers::TxFiller, Provider, SendableTx};
 use alloy_rpc_types_eth::Filter;
-use alloy_signer_local::{coins_bip39::English, MnemonicBuilder};
+use alloy_signer_local::{coins_bip39::English, MnemonicBuilder, PrivateKeySigner};
 use alloy_sol_types::{sol, SolEvent};
 use futures_util::StreamExt;
 use seismic_alloy_consensus::{SeismicReceiptEnvelope, ML_DSA_65_SIGNATURE_GAS};
@@ -82,17 +82,21 @@ enum SigningMethod {
 
 impl SigningMethod {
     /// The dev account on the derivation path for this signing scheme.
-    fn wallet(self, index: usize) -> SeismicWallet<SeismicFoundry> {
+    fn dev_key(self, index: usize) -> PrivateKeySigner {
         let path = match self {
             Self::Ecdsa => format!("m/44'/60'/0'/0/{index}"),
             Self::MlDsa65 => format!("m/44'/5124'/0'/0'/{index}'"),
         };
-        let key = MnemonicBuilder::<English>::default()
+        MnemonicBuilder::<English>::default()
             .phrase(TEST_MNEMONIC)
             .derivation_path(path)
             .unwrap()
             .build()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn wallet(self, index: usize) -> SeismicWallet<SeismicFoundry> {
+        let key = self.dev_key(index);
         match self {
             Self::Ecdsa => SeismicWallet::from_ecdsa_signer(key),
             Self::MlDsa65 => SeismicWallet::from(PqSigner::from_seed(&key.to_bytes().0)),
@@ -304,7 +308,7 @@ async fn test_send_transaction(signing: SigningMethod) {
 /// Requests that ask for a typed transparent transaction are sent as that type.
 async fn test_send_eip1559_and_eip2930_transactions(signing: SigningMethod) {
     let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil, signing);
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -1385,14 +1389,15 @@ async fn test_private_storage_enforcement(signing: SigningMethod) {
 #[ignore = "requires a local PQ reth dev node"]
 async fn pq_reth_authenticated_estimate_and_empty_read() {
     let endpoint = std::env::var("SEISMIC_TEST_RPC_URL").unwrap();
-    let seed = hex!("125fecff385e0688a45480079b430e4c327a498447917e86d52887ab335a5fd5");
-    let signer = PqSigner::from_seed(&seed);
+    let signer = PqSigner::from_seed(&SigningMethod::MlDsa65.dev_key(9).to_bytes().0);
     let sender = signer.address();
-    let provider = crate::SeismicProviderBuilder::new()
-        .wallet(SeismicWallet::new(signer))
-        .connect_http(endpoint.parse().unwrap())
-        .await
-        .unwrap();
+    let url: reqwest::Url = endpoint.parse().unwrap();
+    let builder = crate::SeismicProviderBuilder::new().wallet(SeismicWallet::new(signer));
+    let provider = match url.scheme() {
+        "ws" | "wss" => builder.connect_ws(url).await,
+        _ => builder.connect_http(url).await,
+    }
+    .unwrap();
 
     // The constructor requires nonzero value. Its runtime returns CALLER for empty calldata.
     let mut deploy = SeismicTransactionRequest::default();

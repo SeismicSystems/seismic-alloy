@@ -15,7 +15,7 @@ use alloy_provider::{
     utils::Eip1559Estimation,
     Provider, SendableTx,
 };
-use alloy_rpc_client::RpcClient;
+use alloy_rpc_client::{RpcClient, RpcClientInner};
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_transport::{TransportErrorKind, TransportResult};
 use seismic_alloy_consensus::{
@@ -26,6 +26,7 @@ use seismic_crypto::{
     pq::{Kem, SharedSecret, TxKem},
     AesKeyDomain,
 };
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub use alloy_provider::fillers::GasFiller;
@@ -81,6 +82,35 @@ impl CalldataEncryption {
     /// Whether a secret was encapsulated to the node's TEE key.
     pub const fn is_available(&self) -> bool {
         self.0.is_ok()
+    }
+
+    // A caller can copy the public encapsulated key from an earlier transaction. Only a
+    // valid AEAD tag binds this input to this request and to the provider's secret.
+    fn filled_plaintext(&self, tx: &SeismicTransactionRequest) -> TransportResult<Option<Bytes>> {
+        let (Some(elements), Ok((key, secret))) = (&tx.seismic_elements, &self.0) else {
+            return Ok(None);
+        };
+        if elements.encapsulated_key != *key {
+            return Ok(None);
+        }
+        let invalid = || {
+            TransportErrorKind::custom_str(
+                "input does not authenticate under the supplied encapsulated key",
+            )
+        };
+        let metadata = tx.metadata(tx.inner.from.ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let ciphertext = tx.inner.input.input().ok_or_else(invalid)?;
+        let plaintext = Zeroizing::new(
+            secret
+                .decrypt_aead(
+                    AesKeyDomain::TxRequest,
+                    ciphertext,
+                    elements.get_enclave_nonce(),
+                    &metadata.encode_as_aad(),
+                )
+                .map_err(|_| invalid())?,
+        );
+        Ok(Some(alloy_rlp::Bytes::from_owner(plaintext).into()))
     }
 }
 
@@ -162,6 +192,11 @@ where
         }
     }
 
+    /// Sign estimates on the same transport as the provider, including WebSocket or IPC.
+    pub fn from_wallet(wallet: SeismicWallet<N>) -> Self {
+        Self { wallet: Some(wallet), ..Self::default() }
+    }
+
     /// Supply the encapsulated key and its secret, used to encrypt the signed-read twin sent to
     /// `eth_estimateGas`.
     pub fn with_encryption(mut self, encryption: CalldataEncryption) -> Self {
@@ -170,13 +205,13 @@ where
     }
 }
 
-/// Inputs for a signed gas simulation, collected before the write input is encrypted.
+/// Inputs for a signed gas simulation, including the plaintext used to encrypt its twin.
 #[doc(hidden)]
 pub struct SignedEstimate {
     block_hash: B256,
     block_number: u64,
     base_fee: u64,
-    client: RpcClient,
+    client: Arc<RpcClientInner>,
     plaintext: Bytes,
 }
 
@@ -241,19 +276,28 @@ where
         let (gas_limit, pending) = if let Some(limit) = tx.gas_limit() {
             (limit, None)
         } else {
-            let url = self.rpc_url.clone().ok_or_else(|| {
-                TransportErrorKind::custom_str("RPC URL required for signed estimation")
-            })?;
+            let client = match &self.rpc_url {
+                Some(url) => RpcClient::builder().connect(url.as_str()).await?.into_inner(),
+                None => provider.weak_client().upgrade().ok_or_else(|| {
+                    TransportErrorKind::custom_str("RPC client dropped while estimating gas")
+                })?,
+            };
             let latest = provider
                 .get_block_by_number(BlockNumberOrTag::Latest)
                 .await?
                 .ok_or_else(|| TransportErrorKind::custom_str("Failed to fetch latest block"))?;
             let header = latest.header();
+            let filled_plaintext = match &self.encryption {
+                Some(keys) => keys.filled_plaintext(request)?,
+                None => None,
+            };
             (
                 header.gas_limit(),
                 Some(SignedEstimate {
-                    client: RpcClient::new_http(url),
-                    plaintext: N::get_request_input(tx).cloned().unwrap_or_default(),
+                    client,
+                    plaintext: filled_plaintext
+                        .or_else(|| N::get_request_input(tx).cloned())
+                        .unwrap_or_default(),
                     block_hash: header.hash(),
                     block_number: header.number(),
                     base_fee: header.base_fee_per_gas().unwrap_or_default(),
@@ -261,7 +305,11 @@ where
             )
         };
         let fees = if !request.is_seismic() &&
-            (request.inner.transaction_type == Some(2) ||
+            (matches!(
+                request.preferred_type(),
+                seismic_alloy_consensus::SeismicTxType::Eip4844 |
+                    seismic_alloy_consensus::SeismicTxType::Eip7702
+            ) || matches!(request.inner.transaction_type, Some(2..=4)) ||
                 tx.max_fee_per_gas().is_some() ||
                 tx.max_priority_fee_per_gas().is_some())
         {
@@ -434,7 +482,7 @@ where
 
 /// Signs `tx` and sends it to `eth_estimateGas` as bytes, so the node can authenticate the sender.
 async fn estimate_signed<N: SeismicNetwork>(
-    client: &RpcClient,
+    client: &RpcClientInner,
     wallet: &SeismicWallet<N>,
     tx: N::TransactionRequest,
 ) -> TransportResult<u64>
@@ -516,35 +564,6 @@ impl SeismicElementsFiller {
     pub const fn encryption(&self) -> &CalldataEncryption {
         &self.encryption
     }
-
-    // A caller can copy the public encapsulated key from an earlier transaction. Only a
-    // valid AEAD tag binds this input to this request and to the provider's secret.
-    fn is_encrypted(&self, tx: &SeismicTransactionRequest) -> TransportResult<bool> {
-        let (Some(elements), Ok((key, secret))) = (&tx.seismic_elements, &self.encryption.0) else {
-            return Ok(false);
-        };
-        if elements.encapsulated_key != *key {
-            return Ok(false);
-        }
-        let invalid = || {
-            TransportErrorKind::custom_str(
-                "input does not authenticate under the supplied encapsulated key",
-            )
-        };
-        let metadata = tx.metadata(tx.inner.from.ok_or_else(invalid)?).map_err(|_| invalid())?;
-        let ciphertext = tx.inner.input.input().ok_or_else(invalid)?;
-        let _plaintext = Zeroizing::new(
-            secret
-                .decrypt_aead(
-                    AesKeyDomain::TxRequest,
-                    ciphertext,
-                    elements.get_enclave_nonce(),
-                    &metadata.encode_as_aad(),
-                )
-                .map_err(|_| invalid())?,
-        );
-        Ok(true)
-    }
 }
 
 impl<N: SeismicNetwork> TxFiller<N> for SeismicElementsFiller
@@ -574,7 +593,7 @@ where
                 return FillerControlFlow::Ready;
             }
 
-            if matches!(self.is_encrypted(seismic_tx), Ok(true)) {
+            if matches!(self.encryption.filled_plaintext(seismic_tx), Ok(Some(_))) {
                 FillerControlFlow::Finished
             } else {
                 FillerControlFlow::Ready
@@ -602,7 +621,7 @@ where
         seismic_tx.validate_seismic_consistency().map_err(|e| TransportErrorKind::custom_str(e))?;
 
         // If encryption already happened (our encapsulated key is set), we're done
-        if seismic_tx.is_seismic() && self.is_encrypted(seismic_tx)? {
+        if seismic_tx.is_seismic() && self.encryption.filled_plaintext(seismic_tx)?.is_some() {
             return Ok(None);
         }
 
@@ -754,7 +773,7 @@ mod tests {
             block_hash: B256::repeat_byte(0x11),
             block_number: 1,
             base_fee: 1,
-            client: RpcClient::mocked(node.clone()),
+            client: RpcClient::mocked(node.clone()).into_inner(),
             plaintext: request.inner.input.input().cloned().unwrap_or_default(),
         };
         let filled = futures::executor::block_on(
@@ -770,6 +789,52 @@ mod tests {
 
     fn tx_type(request: &SeismicTransactionRequest) -> u8 {
         TransactionBuilder::<SeismicReth>::output_tx_type(request).into()
+    }
+
+    #[tokio::test]
+    async fn estimates_use_the_plaintext_of_an_already_sealed_request() {
+        let signer = PrivateKeySigner::random();
+        let sender = signer.address();
+        let encryption = CalldataEncryption::for_tee_pubkey(TxIoKeypair::well_known().public_key());
+        let (key, secret) = encryption.keys().unwrap();
+        let mut request =
+            SeismicTransactionRequest::default().to(sender).from(sender).nonce(0).seismic();
+        request.inner.chain_id = Some(31337);
+        request.inner.gas_price = Some(1);
+        request
+            .set_seismic_elements(TxSeismicElements::default().with_encapsulated_key(key.clone()));
+        let expected = Bytes::from_static(b"contract input");
+        request.inner.input =
+            request.metadata(sender).unwrap().client_encrypt(&expected, secret).unwrap().into();
+        let filler =
+            SeismicGasFiller::<SeismicReth>::from_wallet(SeismicWallet::from_ecdsa_signer(signer))
+                .with_encryption(encryption);
+        let node = Asserter::new();
+        node.push_success(&<SeismicReth as Network>::BlockResponse::default());
+        let provider = alloy_provider::RootProvider::new(RpcClient::mocked(node));
+        let (_, pending) = filler.prepare(&provider, &request).await.unwrap();
+        assert_eq!(pending.unwrap().plaintext, expected);
+    }
+
+    #[tokio::test]
+    async fn blob_and_delegation_requests_fill_dynamic_fees_without_fee_hints() {
+        for ty in [3, 4] {
+            let filler = SeismicGasFiller::<SeismicReth>::from_wallet(
+                SeismicWallet::from_ecdsa_signer(PrivateKeySigner::random()),
+            );
+            let request = SeismicTransactionRequest::default()
+                .to(Address::ZERO)
+                .transaction_type(ty)
+                .gas_limit(500_000);
+            let node = Asserter::new();
+            node.push_success(&alloy_rpc_types_eth::FeeHistory {
+                base_fee_per_gas: vec![1, 1],
+                ..Default::default()
+            });
+            let provider = alloy_provider::RootProvider::new(RpcClient::mocked(node));
+            let (fees, _) = filler.prepare(&provider, &request).await.unwrap();
+            assert!(matches!(fees, GasFillable::Eip1559 { .. }));
+        }
     }
 
     /// A node that predates ML-KEM-768 calldata encryption cannot open an estimate twin. A
