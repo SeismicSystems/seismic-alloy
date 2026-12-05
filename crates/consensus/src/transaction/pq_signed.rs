@@ -361,8 +361,8 @@ mod serde_seismic_signature {
         v: &'static str,
         y_parity: &'static str,
         signature_scheme: &'static str,
-        public_key: &'a Bytes,
-        signature: &'a Bytes,
+        pq_public_key: &'a Bytes,
+        pq_signature: &'a Bytes,
     }
 
     #[derive(Deserialize)]
@@ -371,8 +371,9 @@ mod serde_seismic_signature {
         MlDsa65 {
             #[serde(default, rename = "signatureScheme")]
             signature_scheme: Option<String>,
-            #[serde(rename = "publicKey")]
+            #[serde(rename = "pqPublicKey")]
             public_key: Bytes,
+            #[serde(rename = "pqSignature")]
             signature: Bytes,
         },
         SchemeOnly {
@@ -412,8 +413,8 @@ mod serde_seismic_signature {
                     v: "0x0",
                     y_parity: "0x0",
                     signature_scheme: ML_DSA_65_SCHEME_NAME,
-                    public_key: pq.public_key(),
-                    signature: pq.signature(),
+                    pq_public_key: pq.public_key(),
+                    pq_signature: pq.signature(),
                 }
                 .serialize(serializer),
             }
@@ -445,7 +446,7 @@ mod serde_seismic_signature {
                 HumanReadableDe::SchemeOnly { signature_scheme } => {
                     if signature_scheme == ML_DSA_65_SCHEME_NAME {
                         Err(serde::de::Error::custom(
-                            "missing publicKey or signature for ml-dsa-65",
+                            "missing pqPublicKey or pqSignature for ml-dsa-65",
                         ))
                     } else {
                         Err(serde::de::Error::custom(format!(
@@ -1230,8 +1231,8 @@ mod tests {
         assert_eq!(ecdsa_json, raw_json);
         assert_eq!(serde_json::from_value::<SeismicSignature>(ecdsa_json).unwrap(), ecdsa_sig);
 
-        // ML-DSA-65 JSON emits Ethereum-compat zero sentinels + signatureScheme, publicKey,
-        // signature
+        // ML-DSA-65 JSON emits Ethereum-compat zero sentinels + signatureScheme, pqPublicKey,
+        // pqSignature (and no bare `signature` key, which ethers v6 would parse as ECDSA)
         let pq_sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &B256::ZERO);
         let pq_json = serde_json::to_value(&pq_sig).unwrap();
         assert_eq!(pq_json["r"], "0x0");
@@ -1239,9 +1240,41 @@ mod tests {
         assert_eq!(pq_json["v"], "0x0");
         assert_eq!(pq_json["yParity"], "0x0");
         assert_eq!(pq_json["signatureScheme"], ML_DSA_65_SCHEME_NAME);
-        assert!(pq_json.get("publicKey").is_some());
-        assert!(pq_json.get("signature").is_some());
+        let pq = pq_sig.as_ml_dsa65().unwrap();
+        assert_eq!(
+            pq_json,
+            serde_json::json!({
+                "r": "0x0",
+                "s": "0x0",
+                "v": "0x0",
+                "yParity": "0x0",
+                "signatureScheme": ML_DSA_65_SCHEME_NAME,
+                "pqPublicKey": pq.public_key(),
+                "pqSignature": pq.signature(),
+            })
+        );
         assert_eq!(serde_json::from_value::<SeismicSignature>(pq_json.clone()).unwrap(), pq_sig);
+
+        // The pre-rename keys (`publicKey`, `signature`) are not accepted: no alias.
+        let mut old_keys = pq_json.clone();
+        let object = old_keys.as_object_mut().unwrap();
+        let public_key = object.remove("pqPublicKey").unwrap();
+        let signature = object.remove("pqSignature").unwrap();
+        object.insert("publicKey".to_string(), public_key);
+        object.insert("signature".to_string(), signature);
+        assert!(serde_json::from_value::<SeismicSignature>(old_keys.clone()).is_err());
+        // Without `signatureScheme` the old keys are plain unknown fields: what is left is the
+        // redacted zero-sentinel shape, never an ML-DSA-65 signature.
+        old_keys.as_object_mut().unwrap().remove("signatureScheme");
+        assert_eq!(
+            serde_json::from_value::<SeismicSignature>(old_keys.clone()).unwrap(),
+            SeismicSignature::dummy_ecdsa()
+        );
+        // ...and without the sentinels nothing is left to parse.
+        for sentinel in ["r", "s", "v", "yParity"] {
+            old_keys.as_object_mut().unwrap().remove(sentinel);
+        }
+        assert!(serde_json::from_value::<SeismicSignature>(old_keys).is_err());
 
         // Redacted ML-DSA-65 (eth-compat default) emits ONLY the zero sentinels
         let redacted = pq_sig.redacted_for_eth_compat();
