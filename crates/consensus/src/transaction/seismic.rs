@@ -736,6 +736,12 @@ impl TxSeismic {
         keccak256(&buf)
     }
 
+    /// Computes the signing hash (EIP-712 digest when `is_eip712()`, otherwise EIP-2718 RLP
+    /// signing digest).
+    pub fn signature_hash(&self) -> B256 {
+        SignableTransaction::<Signature>::signature_hash(self)
+    }
+
     fn eip712_signature_hash(&self) -> B256 {
         let typed_data = self.eip712_to_type_data();
 
@@ -1033,7 +1039,7 @@ impl SignableTransaction<Signature> for TxSeismic {
         if self.is_eip712() {
             self.eip712_signature_hash()
         } else {
-            keccak256(self.encoded_for_signing())
+            keccak256(SignableTransaction::<Signature>::encoded_for_signing(self))
         }
     }
 }
@@ -1904,8 +1910,8 @@ mod tests {
         };
 
         let mut buf = vec![];
-        tx.encode_for_signing(&mut buf);
-        assert_eq!(tx.payload_len_for_signature(), buf.len());
+        SignableTransaction::<Signature>::encode_for_signing(&tx, &mut buf);
+        assert_eq!(SignableTransaction::<Signature>::payload_len_for_signature(&tx), buf.len());
     }
 
     #[test]
@@ -1931,7 +1937,7 @@ mod tests {
         };
 
         let mut buf = vec![];
-        tx.encode_for_signing(&mut buf);
-        assert_eq!(tx.payload_len_for_signature(), buf.len());
+        SignableTransaction::<Signature>::encode_for_signing(&tx, &mut buf);
+        assert_eq!(SignableTransaction::<Signature>::payload_len_for_signature(&tx), buf.len());
     }
 }
