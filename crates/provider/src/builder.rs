@@ -38,14 +38,13 @@ use alloy_rpc_client::RpcClient;
 use alloy_transport::TransportResult;
 use seismic_alloy_consensus::InputDecryptionElements;
 use seismic_alloy_network::{
-    fillers::{SeismicElementsFiller, SeismicGasFiller},
+    fillers::{CalldataEncryption, SeismicElementsFiller, SeismicGasFiller},
     foundry::SeismicFoundry,
     seismic_network::SeismicNetwork,
     wallet::SeismicWallet,
     SeismicReth,
 };
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
-use seismic_crypto::pq::SharedSecret;
 
 use crate::{
     decrypt::{ResponseDecryptLayer, ResponseDecryptProvider},
@@ -233,6 +232,11 @@ where
     RootProvider<N>: SeismicProviderExt<N>,
 {
     /// Connect via HTTP. Fetches the TEE public key automatically.
+    ///
+    /// The key is fetched here rather than on first use, so a node that cannot be reached or
+    /// does not serve `seismic_getTeePublicKey` fails the connection. A key that was served but
+    /// is not one calldata can be encrypted to does not: see
+    /// [`connect_http_with_tee_pubkey`](Self::connect_http_with_tee_pubkey).
     pub async fn connect_http(
         self,
         url: reqwest::Url,
@@ -242,25 +246,30 @@ where
             .connect_client(RpcClient::new_http(url.clone()));
         let tee_pubkey = temp_provider.get_tee_pubkey().await?;
 
-        self.connect_http_with_tee_pubkey(url, &tee_pubkey)
+        Ok(self.connect_http_with_tee_pubkey(url, &tee_pubkey))
     }
 
     /// Connect via HTTP with a pre-fetched TEE public key (synchronous).
+    ///
+    /// A `tee_pubkey` that is not an ML-KEM-768 encapsulation key (a node that predates ML-KEM
+    /// calldata encryption) still yields a provider: transparent requests work, while shielded
+    /// transactions and signed reads fail with an error saying so. See [`CalldataEncryption`].
     pub fn connect_http_with_tee_pubkey(
         self,
         url: reqwest::Url,
         tee_pubkey: &[u8],
-    ) -> TransportResult<SeismicSignedProvider<N>> {
-        let (filler_chain, shared_secret) = self.signed_filler_chain(url.clone(), tee_pubkey)?;
+    ) -> SeismicSignedProvider<N> {
+        let (filler_chain, encryption) = self.signed_filler_chain(url.clone(), tee_pubkey);
 
-        Ok(ProviderBuilder::<_, _, N>::default()
+        ProviderBuilder::<_, _, N>::default()
             .network::<N>()
-            .layer(ResponseDecryptLayer::new(shared_secret))
+            .layer(ResponseDecryptLayer::new(encryption))
             .layer(filler_chain)
-            .connect_client(RpcClient::new_http(url)))
+            .connect_client(RpcClient::new_http(url))
     }
 
-    /// Connect via WebSocket. Fetches the TEE public key automatically.
+    /// Connect via WebSocket. Fetches the TEE public key automatically, as
+    /// [`connect_http`](Self::connect_http) does.
     pub async fn connect_ws(self, url: reqwest::Url) -> TransportResult<SeismicSignedProvider<N>> {
         let temp_provider = ProviderBuilder::<_, _, N>::default()
             .network::<N>()
@@ -271,34 +280,36 @@ where
         self.connect_ws_with_tee_pubkey(url, &tee_pubkey).await
     }
 
-    /// Connect via WebSocket with a pre-fetched TEE public key.
+    /// Connect via WebSocket with a pre-fetched TEE public key. As with
+    /// [`connect_http_with_tee_pubkey`](Self::connect_http_with_tee_pubkey), the key need not be
+    /// one calldata can be encrypted to.
     pub async fn connect_ws_with_tee_pubkey(
         self,
         url: reqwest::Url,
         tee_pubkey: &[u8],
     ) -> TransportResult<SeismicSignedProvider<N>> {
-        let (filler_chain, shared_secret) = self.signed_filler_chain(url.clone(), tee_pubkey)?;
+        let (filler_chain, encryption) = self.signed_filler_chain(url.clone(), tee_pubkey);
 
         ProviderBuilder::<_, _, N>::default()
             .network::<N>()
-            .layer(ResponseDecryptLayer::new(shared_secret))
+            .layer(ResponseDecryptLayer::new(encryption))
             .layer(filler_chain)
             .connect_ws(WsConnect::new(url))
             .await
     }
 
-    /// Build the signed filler chain. Returns the chain and the shared secret
+    /// Build the signed filler chain. Returns the chain and the calldata encryption
     /// (needed by ResponseDecryptLayer).
     fn signed_filler_chain(
         self,
         url: reqwest::Url,
         tee_pubkey: &[u8],
-    ) -> TransportResult<(SignedFillers<N>, SharedSecret)> {
-        let seismic_filler = SeismicElementsFiller::with_tee_pubkey(tee_pubkey)?;
-        let shared_secret = seismic_filler.shared_secret().clone();
+    ) -> (SignedFillers<N>, CalldataEncryption) {
+        let seismic_filler = SeismicElementsFiller::with_tee_pubkey(tee_pubkey);
+        let encryption = seismic_filler.encryption().clone();
 
-        let gas_filler = SeismicGasFiller::new(url, self.wallet.clone())
-            .with_encryption(seismic_filler.encapsulated_key().clone(), shared_secret.clone());
+        let gas_filler =
+            SeismicGasFiller::new(url, self.wallet.clone()).with_encryption(encryption.clone());
         let filler_chain = JoinFill::new(
             JoinFill::new(
                 JoinFill::new(
@@ -313,7 +324,7 @@ where
             gas_filler,
         );
 
-        Ok((filler_chain, shared_secret))
+        (filler_chain, encryption)
     }
 }
 

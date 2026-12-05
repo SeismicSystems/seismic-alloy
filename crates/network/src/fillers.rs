@@ -17,7 +17,7 @@ use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_transport::{TransportErrorKind, TransportResult};
 use seismic_alloy_consensus::{InputDecryptionElements, TxSeismicElements};
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
-use seismic_crypto::pq::SharedSecret;
+use seismic_crypto::pq::{Kem, SharedSecret, TxKem};
 
 pub use alloy_provider::fillers::GasFiller;
 
@@ -29,6 +29,50 @@ where
     P: Provider<N> + ?Sized,
 {
     provider.root().client().request_noparams("seismic_getTeePublicKey").await
+}
+
+/// A provider's calldata encryption: the secret it encapsulated to the node's TEE public key
+/// (once, at provider creation) and the encapsulated key every shielded transaction carries, or
+/// the reason the node's key admits neither.
+///
+/// A node that predates ML-KEM-768 calldata encryption serves a TEE key of another scheme, which
+/// nothing can be encapsulated to. A provider for such a node is still built: transparent
+/// requests need no encryption and are unaffected, while a shielded transaction, a signed read
+/// and the decryption of a response fail with that reason. Nothing falls back to another scheme.
+#[derive(Clone, Debug)]
+pub struct CalldataEncryption(Result<(Bytes, SharedSecret), String>);
+
+impl CalldataEncryption {
+    /// Encapsulates a fresh secret to `tee_pubkey`.
+    pub fn for_tee_pubkey(tee_pubkey: &[u8]) -> Self {
+        Self(TxSeismicElements::encapsulate(tee_pubkey).map_err(|e| {
+            if tee_pubkey.len() == TxKem::ENCAPSULATION_KEY_LEN {
+                format!("node TEE key is not a valid ML-KEM-768 encapsulation key: {e}")
+            } else {
+                format!(
+                    "node is not ML-KEM-768 enabled (got {}-byte TEE key, expected {})",
+                    tee_pubkey.len(),
+                    TxKem::ENCAPSULATION_KEY_LEN
+                )
+            }
+        }))
+    }
+
+    /// The encapsulated key and the secret it encapsulates, or an error saying why the node's
+    /// TEE key could not be encapsulated to.
+    pub fn keys(&self) -> TransportResult<(&Bytes, &SharedSecret)> {
+        match &self.0 {
+            Ok((encapsulated_key, shared_secret)) => Ok((encapsulated_key, shared_secret)),
+            Err(reason) => Err(TransportErrorKind::custom_str(&format!(
+                "calldata encryption unavailable: {reason}"
+            ))),
+        }
+    }
+
+    /// Whether a secret was encapsulated to the node's TEE key.
+    pub const fn is_available(&self) -> bool {
+        self.0.is_ok()
+    }
 }
 
 /// Gas filler for the Seismic provider. The node sanitizes `from` on all
@@ -47,7 +91,7 @@ where
     wallet: Option<SeismicWallet<N>>,
     /// The encapsulated key and its secret, for re-encrypting the estimate twin's calldata under
     /// `signed_read = true`.
-    encryption: Option<(Bytes, SharedSecret)>,
+    encryption: Option<CalldataEncryption>,
 }
 
 impl<N: SeismicNetwork> Default for SeismicGasFiller<N>
@@ -75,8 +119,8 @@ where
 
     /// Supply the encapsulated key and its secret, used to encrypt the signed-read twin sent to
     /// `eth_estimateGas`.
-    pub fn with_encryption(mut self, encapsulated_key: Bytes, shared_secret: SharedSecret) -> Self {
-        self.encryption = Some((encapsulated_key, shared_secret));
+    pub fn with_encryption(mut self, encryption: CalldataEncryption) -> Self {
+        self.encryption = Some(encryption);
         self
     }
 }
@@ -193,12 +237,15 @@ where
             // ciphertext. A fresh encryption nonce keeps it off the write's (key, nonce) pair.
             let seismic_estimate: &SeismicTransactionRequest = tx_for_estimate.as_ref();
             if seismic_estimate.is_seismic() {
-                let (encapsulated_key, shared_secret) =
-                    self.encryption.as_ref().ok_or_else(|| {
+                let (encapsulated_key, shared_secret) = self
+                    .encryption
+                    .as_ref()
+                    .ok_or_else(|| {
                         TransportErrorKind::custom_str(
                             "Encryption keys required to build the signed-read gas estimate",
                         )
-                    })?;
+                    })?
+                    .keys()?;
                 let plaintext = plaintext.ok_or_else(|| {
                     TransportErrorKind::custom_str("Missing calldata for seismic gas estimation")
                 })?;
@@ -260,24 +307,26 @@ pub const BLOCKS_WINDOW: u64 = 100;
 /// to avoid the complexity of sharing provider state between separate fillers.
 #[derive(Clone, Debug)]
 pub struct SeismicElementsFiller {
-    /// Encapsulated key produced against the TEE public key at provider creation; every
-    /// transaction carries it
-    encapsulated_key: Bytes,
+    /// The secret encapsulated to the TEE public key at provider creation and its encapsulated
+    /// key, which every transaction carries
+    encryption: CalldataEncryption,
     /// Custom blocks window for transaction expiration (overrides BLOCKS_WINDOW)
     blocks_window: Option<u64>,
-    /// The encapsulated secret, for encryption/decryption
-    shared_secret: SharedSecret,
     /// Whether seismic calls should be marked as signed_read (true for signed providers)
     signed_read: bool,
 }
 
 impl SeismicElementsFiller {
     /// Create by encapsulating a fresh secret to the TEE pubkey (signed_read defaults to false).
-    /// Errors if `tee_pubkey` is not a valid key.
-    pub fn with_tee_pubkey(tee_pubkey: &[u8]) -> TransportResult<Self> {
-        let (encapsulated_key, shared_secret) = TxSeismicElements::encapsulate(tee_pubkey)
-            .map_err(|e| TransportErrorKind::custom_str(&format!("Invalid TEE pubkey: {e:?}")))?;
-        Ok(Self { encapsulated_key, blocks_window: None, shared_secret, signed_read: false })
+    ///
+    /// If `tee_pubkey` is not a key a secret can be encapsulated to, the filler is still created:
+    /// it leaves transparent requests alone and fails seismic ones, see [`CalldataEncryption`].
+    pub fn with_tee_pubkey(tee_pubkey: &[u8]) -> Self {
+        Self {
+            encryption: CalldataEncryption::for_tee_pubkey(tee_pubkey),
+            blocks_window: None,
+            signed_read: false,
+        }
     }
 
     /// Set whether seismic calls should be marked as signed_read
@@ -292,14 +341,10 @@ impl SeismicElementsFiller {
         self
     }
 
-    /// Get the encapsulated key every transaction carries
-    pub const fn encapsulated_key(&self) -> &Bytes {
-        &self.encapsulated_key
-    }
-
-    /// Get the shared secret for response decryption
-    pub const fn shared_secret(&self) -> &SharedSecret {
-        &self.shared_secret
+    /// Get the encapsulated key every transaction carries and the shared secret for response
+    /// decryption
+    pub const fn encryption(&self) -> &CalldataEncryption {
+        &self.encryption
     }
 
     /// Check whether a transaction has already been encrypted by this filler.
@@ -308,7 +353,8 @@ impl SeismicElementsFiller {
     /// Users never set it directly (it's produced by the filler's encapsulation),
     /// so a match means we already ran.
     fn is_encrypted(&self, tx: &SeismicTransactionRequest) -> bool {
-        tx.seismic_elements.as_ref().map_or(false, |e| e.encapsulated_key == self.encapsulated_key)
+        let Ok((encapsulated_key, _)) = &self.encryption.0 else { return false };
+        tx.seismic_elements.as_ref().map_or(false, |e| e.encapsulated_key == *encapsulated_key)
     }
 }
 
@@ -399,6 +445,8 @@ where
         }
         let plaintext = plaintext.clone();
 
+        let (encapsulated_key, _) = self.encryption.keys()?;
+
         // Extract user-provided overrides from partial elements (if any)
         let partial = seismic_tx.seismic_elements.as_ref();
         let user_recent_block_hash = partial.map(|e| e.recent_block_hash).filter(|h| !h.is_zero());
@@ -433,7 +481,7 @@ where
 
         // Create seismic elements (without full metadata yet, will encrypt in fill())
         let elements = TxSeismicElements::default()
-            .with_encapsulated_key(self.encapsulated_key.clone())
+            .with_encapsulated_key(encapsulated_key.clone())
             .with_encryption_nonce(encryption_nonce)
             .with_message_version(message_version)
             .with_recent_block_hash(recent_block_hash)
@@ -473,10 +521,10 @@ where
             })?;
 
             // Encrypt using metadata.client_encrypt()
-            let encrypted =
-                metadata.client_encrypt(&plaintext, &self.shared_secret).map_err(|e| {
-                    TransportErrorKind::custom_str(&format!("Error encrypting input: {:?}", e))
-                })?;
+            let (_, shared_secret) = self.encryption.keys()?;
+            let encrypted = metadata.client_encrypt(&plaintext, shared_secret).map_err(|e| {
+                TransportErrorKind::custom_str(&format!("Error encrypting input: {:?}", e))
+            })?;
 
             // Set encrypted input
             N::set_request_input(builder, encrypted)
