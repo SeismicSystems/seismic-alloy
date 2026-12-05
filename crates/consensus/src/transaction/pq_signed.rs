@@ -17,7 +17,8 @@ use crate::{InputDecryptionElements, TxSeismic, TxSeismicElements, SEISMIC_TX_TY
 use alloy_consensus::{
     crypto::RecoveryError,
     transaction::{RlpEcdsaDecodableTx, RlpEcdsaEncodableTx, TxHashable},
-    SignableTransaction, Signed, Transaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxLegacy,
+    SignableTransaction, Signed, Transaction, TxEip1559, TxEip2930, TxEip4844, TxEip4844Variant,
+    TxEip4844WithSidecar, TxEip7702, TxLegacy,
 };
 use alloy_eips::eip2718::LEGACY_TX_TYPE_ID;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxHash, B256, U256};
@@ -762,6 +763,8 @@ impl_seismic_signable!(TxLegacy);
 impl_seismic_signable!(TxEip2930);
 impl_seismic_signable!(TxEip1559);
 impl_seismic_signable!(TxEip4844);
+impl_seismic_signable!(TxEip4844Variant<T>, T);
+impl_seismic_signable!(TxEip4844WithSidecar<T>, T);
 impl_seismic_signable!(TxEip7702);
 impl_seismic_signable!(TxSeismic);
 
@@ -769,7 +772,7 @@ impl_seismic_signable!(TxSeismic);
 mod tests {
     use super::*;
     use crate::SeismicTypedTransaction;
-    use alloy_consensus::{BlobTransactionSidecar, TxEip4844WithSidecar, Typed2718};
+    use alloy_consensus::{BlobTransactionSidecar, Typed2718};
     use alloy_eips::{
         eip4844::{Blob, Bytes48},
         eip7702::{Authorization, SignedAuthorization},
@@ -970,6 +973,15 @@ mod tests {
         let with_sidecar = TxEip4844WithSidecar::from_tx_and_sidecar(tx, sidecar);
         let sig = SeismicSignature::Ecdsa(raw_sig);
         assert_eq!(seismic_tx_hash(&with_sidecar, &sig, with_sidecar.ty()), std_hash);
+
+        // The same through the signed wrappers of both blob transaction forms.
+        let variant = TxEip4844Variant::TxEip4844WithSidecar(with_sidecar.clone());
+        let signed =
+            SignableTransaction::<SeismicSignature>::into_signed(with_sidecar, sig.clone());
+        assert_eq!(*signed.hash(), std_hash);
+        let signed = SignableTransaction::<SeismicSignature>::into_signed(variant, sig);
+        assert_eq!(*signed.hash(), std_hash);
+        assert_eq!(signed.recover_signer().unwrap(), ecdsa_address());
     }
 
     /// Recovery must not return a sender for an ML-DSA-65 signature on a transaction that cannot
