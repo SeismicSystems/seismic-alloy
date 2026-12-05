@@ -106,6 +106,7 @@ macro_rules! signing_method_tests {
             signing_method_tests!(@tests $signing;
                 test_send_transaction_with_empty_input,
                 test_send_transaction,
+                test_send_eip1559_and_eip2930_transactions,
                 test_call_ext_transparent_call,
                 test_precompile_rng_different_per_tx,
                 test_legacy_tx_input_is_plaintext,
@@ -285,6 +286,35 @@ async fn test_send_transaction(signing: SigningMethod) {
 
     let code = provider.get_code_at(contract_address).await.unwrap();
     assert_eq!(code, ContractTestContext::get_code());
+}
+
+/// Requests that ask for a typed transparent transaction are sent as that type.
+async fn test_send_eip1559_and_eip2930_transactions(signing: SigningMethod) {
+    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let wallet = get_wallet(&anvil, signing);
+    let provider = crate::SeismicProviderBuilder::new()
+        .foundry()
+        .wallet(wallet)
+        .connect_http(anvil.endpoint_url())
+        .await
+        .unwrap();
+    let transfer = || -> SeismicTransactionRequest {
+        seismic_foundry_tx_builder().with_to(Address::ZERO).with_value(U256::from(1)).into()
+    };
+
+    let mut eip1559 = transfer();
+    eip1559.inner.transaction_type = Some(2);
+    let receipt = provider.send_transaction(eip1559.into()).await.unwrap().get_receipt().await;
+    let receipt = receipt.unwrap();
+    assert!(receipt.status());
+    assert!(matches!(receipt.inner.inner, SeismicReceiptEnvelope::Eip1559(_)));
+
+    let mut eip2930 = transfer();
+    eip2930.inner.access_list = Some(Default::default());
+    let receipt = provider.send_transaction(eip2930.into()).await.unwrap().get_receipt().await;
+    let receipt = receipt.unwrap();
+    assert!(receipt.status());
+    assert!(matches!(receipt.inner.inner, SeismicReceiptEnvelope::Eip2930(_)));
 }
 
 // ========================================================================
