@@ -397,7 +397,7 @@ mod tests {
     const PLAINTEXT: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
 
     fn wallet() -> SeismicWallet<SeismicReth> {
-        SeismicWallet::from(PrivateKeySigner::random())
+        SeismicWallet::from_ecdsa_signer(PrivateKeySigner::random())
     }
 
     fn signed_provider(tee_pubkey: &[u8]) -> SeismicSignedProvider<SeismicReth> {
