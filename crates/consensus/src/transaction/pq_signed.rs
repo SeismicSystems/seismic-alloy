@@ -459,6 +459,13 @@ mod serde_seismic_signature {
     }
 }
 
+/// Whether the transaction's type and shape allow a post-quantum (ML-DSA-65) signature: EIP-2930
+/// (`0x01`), EIP-1559 (`0x02`), or Seismic (`0x4A`) with an empty authorization list.
+fn pq_signature_allowed(tx: &impl Transaction) -> bool {
+    matches!(tx.ty(), 1 | 2 | SEISMIC_TX_TYPE_ID) &&
+        tx.authorization_list().is_none_or(|list| list.is_empty())
+}
+
 /// Whether the transaction can carry a post-quantum (ML-DSA-65) signature on this chain.
 ///
 /// Only EIP-2930 (`0x01`), EIP-1559 (`0x02`), and Seismic (`0x4A`, with an empty authorization
@@ -524,13 +531,8 @@ fn encoded_len_with_type<T: RlpEcdsaEncodableTx>(
     ty: u8,
 ) -> usize {
     match signature {
-        SeismicSignature::Ecdsa(sig) => {
-            if ty == LEGACY_TX_TYPE_ID {
-                tx.rlp_encoded_length_with_signature(sig)
-            } else {
-                1 + tx.rlp_encoded_length_with_signature(sig)
-            }
-        }
+        // The type's own length, to match `encode_with_type`.
+        SeismicSignature::Ecdsa(sig) => tx.eip2718_encoded_length(sig),
         SeismicSignature::MlDsa65(_) => {
             usize::from(ty != LEGACY_TX_TYPE_ID) +
                 rlp_header_ml_dsa65(tx, signature).length_with_payload()
@@ -545,12 +547,9 @@ fn encode_with_type<T: RlpEcdsaEncodableTx>(
     out: &mut dyn BufMut,
 ) {
     match signature {
-        SeismicSignature::Ecdsa(sig) => {
-            if ty != LEGACY_TX_TYPE_ID {
-                out.put_u8(ty);
-            }
-            tx.rlp_encode_signed(sig, out);
-        }
+        // The type's own encoding, not the generic one: legacy transactions have no type byte
+        // and write `v` as 27/28/EIP-155, and a transaction enum encodes as its variant.
+        SeismicSignature::Ecdsa(sig) => tx.eip2718_encode_with_type(sig, ty, out),
         SeismicSignature::MlDsa65(_) => {
             if ty != LEGACY_TX_TYPE_ID {
                 out.put_u8(ty);
@@ -589,9 +588,15 @@ pub(crate) fn seismic_tx_hash<T: RlpEcdsaEncodableTx>(
     signature: &SeismicSignature,
     ty: u8,
 ) -> TxHash {
-    let mut buf = Vec::with_capacity(encoded_len_with_type(tx, signature, ty));
-    encode_with_type(tx, signature, ty, &mut buf);
-    keccak256(buf)
+    match signature {
+        // The type's own hash: a blob transaction's hash does not cover its sidecar.
+        SeismicSignature::Ecdsa(sig) => RlpEcdsaEncodableTx::tx_hash_with_type(tx, sig, ty),
+        SeismicSignature::MlDsa65(_) => {
+            let mut buf = Vec::with_capacity(encoded_len_with_type(tx, signature, ty));
+            encode_with_type(tx, signature, ty, &mut buf);
+            keccak256(buf)
+        }
+    }
 }
 
 /// The encoding, decoding and sender recovery methods of a [`SeismicSigned`] transaction.
@@ -616,11 +621,17 @@ pub trait SeismicSignedTx<T>: Sized {
         T: RlpEcdsaDecodableTx + Transaction;
 
     /// Verifies the signature and returns the sender (with EIP-2 low-s enforcement for ECDSA).
+    ///
+    /// Fails for an ML-DSA-65 signature on a transaction that cannot carry one (any type other
+    /// than `0x01`, `0x02`, `0x4A`, or a `0x4A` with a non-empty authorization list).
     fn recover_signer(&self) -> Result<Address, RecoveryError>
     where
         T: SignableTransaction<SeismicSignature>;
 
     /// Verifies the signature and returns the sender without EIP-2 low-s enforcement on ECDSA.
+    ///
+    /// Fails for an ML-DSA-65 signature on a transaction that cannot carry one, like
+    /// [`Self::recover_signer`].
     fn recover_signer_unchecked(&self) -> Result<Address, RecoveryError>
     where
         T: SignableTransaction<SeismicSignature>;
@@ -682,6 +693,9 @@ where
     where
         T: SignableTransaction<SeismicSignature>,
     {
+        if self.signature().is_pq() && !pq_signature_allowed(self.tx()) {
+            return Err(RecoveryError::new());
+        }
         self.signature().recover_signer(&self.signature_hash())
     }
 
@@ -689,6 +703,9 @@ where
     where
         T: SignableTransaction<SeismicSignature>,
     {
+        if self.signature().is_pq() && !pq_signature_allowed(self.tx()) {
+            return Err(RecoveryError::new());
+        }
         self.signature().recover_signer_unchecked(&self.signature_hash())
     }
 }
@@ -754,8 +771,12 @@ impl_seismic_signable!(TxSeismic);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::Typed2718;
-    use alloy_eips::eip7702::{Authorization, SignedAuthorization};
+    use crate::SeismicTypedTransaction;
+    use alloy_consensus::{BlobTransactionSidecar, Typed2718};
+    use alloy_eips::{
+        eip4844::{Blob, Bytes48},
+        eip7702::{Authorization, SignedAuthorization},
+    };
     use alloy_primitives::hex;
     use k256::ecdsa::SigningKey;
 
@@ -870,6 +891,145 @@ mod tests {
             SeismicSignature::Ecdsa(raw_sig),
         );
         assert_eq!(seismic_signed.hash(), std_signed.hash());
+    }
+
+    /// The ECDSA branch must use each type's own encoding: a legacy transaction held in
+    /// [`SeismicTypedTransaction`] encodes `v` as 27/28/EIP-155, not as a bare parity bit.
+    #[test]
+    fn legacy_ecdsa_via_typed_enum_matches_standard_ethereum_wire_and_hash() {
+        let tx = TxLegacy {
+            chain_id: Some(5124),
+            nonce: 5,
+            gas_price: 20_000_000_000,
+            gas_limit: 21_000,
+            ..Default::default()
+        };
+        let raw_sig = ecdsa_sign(&SignableTransaction::<Signature>::signature_hash(&tx));
+        let std_signed = SignableTransaction::<Signature>::into_signed(tx.clone(), raw_sig);
+        let mut std_buf = Vec::new();
+        std_signed.eip2718_encode(&mut std_buf);
+        assert_eq!(*std_signed.hash(), keccak256(&std_buf));
+
+        let sig = SeismicSignature::Ecdsa(raw_sig);
+        let typed = SeismicTypedTransaction::Legacy(tx);
+        let mut buf = Vec::new();
+        seismic_eip2718_encode(&typed, &sig, &mut buf);
+        assert_eq!(buf, std_buf);
+        assert_eq!(seismic_eip2718_encoded_length(&typed, &sig), std_buf.len());
+        assert_eq!(seismic_tx_hash(&typed, &sig, typed.ty()), keccak256(&buf));
+        assert_eq!(seismic_tx_hash(&typed, &sig, typed.ty()), *std_signed.hash());
+        assert_eq!(typed.eip2718_encoded_length(&raw_sig), std_buf.len());
+        assert_eq!(typed.network_encoded_length(&raw_sig), std_buf.len());
+
+        let decoded = TxLegacy::rlp_decode_signed(&mut buf.as_slice()).unwrap();
+        assert_eq!(decoded, std_signed);
+    }
+
+    #[test]
+    fn typed_ecdsa_via_typed_enum_matches_standard_ethereum_wire_and_hash() {
+        let txs = [
+            SeismicTypedTransaction::Eip2930(sample_eip2930()),
+            SeismicTypedTransaction::Eip1559(sample_eip1559()),
+            SeismicTypedTransaction::Eip4844(TxEip4844 { chain_id: 5124, ..Default::default() }),
+            SeismicTypedTransaction::Eip7702(TxEip7702 { chain_id: 5124, ..Default::default() }),
+            SeismicTypedTransaction::Seismic(sample_seismic()),
+        ];
+        for typed in txs {
+            let raw_sig = ecdsa_sign(&typed.signature_hash());
+            let sig = SeismicSignature::Ecdsa(raw_sig);
+
+            // What alloy writes for the bare transaction type.
+            let mut std_buf = Vec::new();
+            match &typed {
+                SeismicTypedTransaction::Legacy(tx) => tx.eip2718_encode(&raw_sig, &mut std_buf),
+                SeismicTypedTransaction::Eip2930(tx) => tx.eip2718_encode(&raw_sig, &mut std_buf),
+                SeismicTypedTransaction::Eip1559(tx) => tx.eip2718_encode(&raw_sig, &mut std_buf),
+                SeismicTypedTransaction::Eip4844(tx) => tx.eip2718_encode(&raw_sig, &mut std_buf),
+                SeismicTypedTransaction::Eip7702(tx) => tx.eip2718_encode(&raw_sig, &mut std_buf),
+                SeismicTypedTransaction::Seismic(tx) => tx.eip2718_encode(&raw_sig, &mut std_buf),
+            }
+            assert_eq!(std_buf[0], typed.ty());
+
+            let mut buf = Vec::new();
+            seismic_eip2718_encode(&typed, &sig, &mut buf);
+            assert_eq!(buf, std_buf);
+            assert_eq!(seismic_eip2718_encoded_length(&typed, &sig), std_buf.len());
+            assert_eq!(seismic_tx_hash(&typed, &sig, typed.ty()), keccak256(&std_buf));
+        }
+    }
+
+    /// The hash of a blob transaction never covers its sidecar.
+    #[test]
+    fn eip4844_with_sidecar_ecdsa_hash_excludes_sidecar() {
+        let tx = TxEip4844 { chain_id: 5124, nonce: 4, gas_limit: 21_000, ..Default::default() };
+        let raw_sig = ecdsa_sign(&SignableTransaction::<Signature>::signature_hash(&tx));
+        let std_hash = *SignableTransaction::<Signature>::into_signed(tx.clone(), raw_sig).hash();
+
+        let sidecar = BlobTransactionSidecar::new(
+            vec![Blob::repeat_byte(1)],
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3)],
+        );
+        let with_sidecar = TxEip4844WithSidecar::from_tx_and_sidecar(tx, sidecar);
+        let sig = SeismicSignature::Ecdsa(raw_sig);
+        assert_eq!(seismic_tx_hash(&with_sidecar, &sig, with_sidecar.ty()), std_hash);
+
+        // The same through the signed wrappers of both blob transaction forms.
+        let variant = TxEip4844Variant::TxEip4844WithSidecar(with_sidecar.clone());
+        let signed =
+            SignableTransaction::<SeismicSignature>::into_signed(with_sidecar, sig.clone());
+        assert_eq!(*signed.hash(), std_hash);
+        let signed = SignableTransaction::<SeismicSignature>::into_signed(variant, sig);
+        assert_eq!(*signed.hash(), std_hash);
+        assert_eq!(signed.recover_signer().unwrap(), ecdsa_address());
+    }
+
+    /// Recovery must not return a sender for an ML-DSA-65 signature on a transaction that cannot
+    /// carry one, however the signed transaction was built (`into_signed`, JSON, ...).
+    #[test]
+    fn recover_signer_rejects_pq_on_unsupported_type_or_auth_list() {
+        fn pq_signed<T: SignableTransaction<SeismicSignature>>(tx: T) -> SeismicSigned<T> {
+            let prehash = SignableTransaction::<SeismicSignature>::signature_hash(&tx);
+            tx.into_signed(SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash))
+        }
+        fn assert_rejected<T: SeismicSignable>(signed: &SeismicSigned<T>) {
+            assert!(signed.recover_signer().is_err());
+            assert!(signed.recover_signer_unchecked().is_err());
+        }
+
+        assert_rejected(&pq_signed(TxLegacy { chain_id: Some(5124), ..Default::default() }));
+        assert_rejected(&pq_signed(TxEip4844 { chain_id: 5124, ..Default::default() }));
+        assert_rejected(&pq_signed(TxEip7702 { chain_id: 5124, ..Default::default() }));
+
+        let mut with_auth = sample_seismic();
+        let auth = Authorization {
+            chain_id: U256::from(5124),
+            address: Address::repeat_byte(0x11),
+            nonce: 0,
+        };
+        with_auth.authorization_list.push(SignedAuthorization::new_unchecked(
+            auth,
+            0,
+            U256::from(1),
+            U256::from(1),
+        ));
+        assert_rejected(&pq_signed(with_auth.clone()));
+
+        // The supported shapes still recover: ML-DSA-65 without an authorization list, and
+        // ECDSA with one.
+        let pq_address = address_from_public_key(&TxSignatureScheme::public_key(&pq_signing_key()));
+        let pq_ok = pq_signed(sample_seismic());
+        assert_eq!(pq_ok.recover_signer().unwrap(), pq_address);
+        assert_eq!(pq_ok.recover_signer_unchecked().unwrap(), pq_address);
+        assert_eq!(pq_signed(sample_eip2930()).recover_signer().unwrap(), pq_address);
+
+        let prehash = SignableTransaction::<SeismicSignature>::signature_hash(&with_auth);
+        let ecdsa_ok = SignableTransaction::<SeismicSignature>::into_signed(
+            with_auth,
+            SeismicSignature::Ecdsa(ecdsa_sign(&prehash)),
+        );
+        assert_eq!(ecdsa_ok.recover_signer().unwrap(), ecdsa_address());
+        assert_eq!(ecdsa_ok.recover_signer_unchecked().unwrap(), ecdsa_address());
     }
 
     #[test]
