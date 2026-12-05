@@ -481,6 +481,12 @@ impl From<TxSeismic> for SeismicTransactionRequest {
     }
 }
 
+/// Sets `from` to the recovered signer, or to `None` when the signature does not verify: the
+/// conversion cannot fail, so a bad signature is not an error here.
+///
+/// Callers that need an authenticated sender must not take it from this conversion. Recover the
+/// signer first and carry it in a [`Recovered`](alloy_consensus::transaction::Recovered)
+/// transaction.
 impl<T> From<Signed<T, Signature>> for SeismicTransactionRequest
 where
     T: SignableTransaction<Signature> + Into<SeismicTransactionRequest>,
@@ -497,6 +503,13 @@ where
     }
 }
 
+/// Sets `from` to the recovered signer, or to `None` when the signature does not verify or the
+/// transaction cannot carry it: the conversion cannot fail, so a bad signature is not an error
+/// here.
+///
+/// Callers that need an authenticated sender must not take it from this conversion. Recover the
+/// signer first and carry it in a [`Recovered`](alloy_consensus::transaction::Recovered)
+/// transaction.
 impl<T> From<SeismicSigned<T>> for SeismicTransactionRequest
 where
     T: SeismicSignable + Into<SeismicTransactionRequest>,
@@ -615,6 +628,9 @@ impl TransactionBuilder7702 for SeismicTransactionRequest {
 }
 
 impl Decodable712 for SeismicTransactionRequest {
+    /// Decodes the typed data into a request. This does not authenticate it: as with the
+    /// conversion from a signed transaction, `from` is `None` when the signature does not
+    /// verify.
     fn decode_712(typed_data: &TypedDataRequest) -> Eip712Result<Self> {
         Ok(typed_data.decode_tx()?.into())
     }
