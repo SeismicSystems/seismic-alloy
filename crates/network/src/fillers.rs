@@ -19,7 +19,7 @@ use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_transport::{TransportErrorKind, TransportResult};
 use seismic_alloy_consensus::{
-    InputDecryptionElements, TxSeismicElements, ML_DSA_65_SIGNATURE_GAS,
+    InputDecryptionElements, TxSeismicElements, WireGas, ML_DSA_65_SIGNATURE_GAS,
 };
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
 use seismic_crypto::pq::SharedSecret;
@@ -284,13 +284,10 @@ where
             // Nodes require a signed simulation to declare `signed_read = true`, and that flag
             // is bound into the AEAD's AAD, so the twin needs its own elements and its own
             // ciphertext. A fresh encryption nonce keeps it off the write's (key, nonce) pair.
-            let sender = {
-                let (encapsulated_key, shared_secret) =
-                    self.encryption.as_ref().ok_or_else(|| {
-                        TransportErrorKind::custom_str(
-                            "Encryption keys required for signed gas estimation",
-                        )
-                    })?;
+            let (encapsulated_key, shared_secret) = self.encryption.as_ref().ok_or_else(|| {
+                TransportErrorKind::custom_str("Encryption keys required for signed gas estimation")
+            })?;
+            let (sender, twin_input) = {
                 let estimate: &mut SeismicTransactionRequest = tx_for_estimate.as_mut();
                 let elements = estimate.seismic_elements.clone().unwrap_or_else(|| {
                     TxSeismicElements::default()
@@ -317,10 +314,10 @@ where
                     metadata.client_encrypt(&plaintext, shared_secret).map_err(|e| {
                         TransportErrorKind::custom_str(&format!("Error encrypting input: {:?}", e))
                     })?;
-                N::set_request_input(&mut tx_for_estimate, encrypted).map_err(|_| {
+                N::set_request_input(&mut tx_for_estimate, encrypted.clone()).map_err(|_| {
                     TransportErrorKind::custom_str("Error setting encrypted estimate input")
                 })?;
-                sender
+                (sender, encrypted)
             };
 
             // Sign and send as bytes so the node can authenticate the sender
@@ -339,18 +336,24 @@ where
 
             if let Some(builder) = tx.as_mut_builder() {
                 let request: &SeismicTransactionRequest = builder.as_ref();
-                let data = N::get_request_input(builder).map_or(&[][..], |b| b.as_ref());
-                // The RPC executes the plaintext estimate. Budget the extra intrinsic cost of
-                // the final ciphertext as well as its Prague floor, including floor-bound calls.
-                let limit = if request.is_seismic() {
-                    let (initial, floor) = wire_gas(data, builder.to().is_none(), signature_gas);
-                    let (plain_initial, _) =
-                        wire_gas(&plaintext, builder.to().is_none(), signature_gas);
-                    gas_limit.saturating_add(initial.saturating_sub(plain_initial)).max(floor)
+                let is_create = builder.to().is_none();
+                let input = N::get_request_input(builder).map_or(&[][..], |b| b.as_ref());
+                // The node meters the twin's signed input the way a block would, so the estimate
+                // already pays for the twin's bytes. What is sent carries different bytes: a
+                // shielded write its own ciphertext, a transparent write its calldata.
+                let awaits_encryption = request.is_seismic() &&
+                    request
+                        .seismic_elements
+                        .as_ref()
+                        .is_none_or(|elements| elements.encapsulated_key != *encapsulated_key);
+                let actual = if awaits_encryption {
+                    // Its ciphertext will be as long as the twin's; assume the costliest bytes.
+                    WireGas::upper_bound(twin_input.len(), is_create, signature_gas)
                 } else {
-                    // Seismic ignores access lists for both intrinsic gas and storage warming.
-                    gas_limit
+                    WireGas::new(input, is_create, signature_gas)
                 };
+                let twin = WireGas::new(&twin_input, is_create, signature_gas);
+                let limit = gas_limit_from_twin_estimate(gas_limit, twin, actual);
                 match &mut fees {
                     GasFillable::Legacy { gas_limit, .. } |
                     GasFillable::Eip1559 { gas_limit, .. } => *gas_limit = limit,
@@ -361,11 +364,23 @@ where
     }
 }
 
-/// Intrinsic and floor cost of the signed wire input under Seismic's Prague rules.
-fn wire_gas(data: &[u8], create: bool, signature_gas: u64) -> (u64, u64) {
-    let tokens: u64 = data.iter().map(|&byte| if byte == 0 { 1 } else { 4 }).sum();
-    let base = if create { 53_000 + 2 * (data.len() as u64).div_ceil(32) } else { 21_000 };
-    (base + 4 * tokens + signature_gas, 21_000 + 10 * tokens + signature_gas)
+/// Gas limit for a transaction from the node's `eth_estimateGas` of its signed-read twin.
+///
+/// The node meters the twin's signed input exactly as block execution would, so `estimate`
+/// already covers the twin's intrinsic gas and floor. The transaction that is sent has different
+/// input bytes (for a shielded write, a ciphertext of the same length under another nonce and
+/// AAD), so the limit is
+/// `max(estimate + max(0, actual.intrinsic - twin.intrinsic), actual.pool_minimum())`:
+/// the estimate is raised by whatever the actual bytes cost beyond the twin's, never lowered,
+/// and is never below what the pool and the EVM require of the actual transaction.
+///
+/// `twin` and `actual` must be metered with the same `signature_gas`, that of the scheme that
+/// signs both. Intrinsic gas that [`WireGas`] leaves out (an authorization list) is the same for
+/// both, so it is in `estimate` and cancels in the difference.
+pub fn gas_limit_from_twin_estimate(estimate: u64, twin: WireGas, actual: WireGas) -> u64 {
+    estimate
+        .saturating_add(actual.intrinsic.saturating_sub(twin.intrinsic))
+        .max(actual.pool_minimum())
 }
 
 /// Default number of blocks to add to current block for transaction expiration
@@ -693,12 +708,102 @@ mod tests {
         );
     }
 
+    /// Twin and actual ciphertexts have the same length but not the same bytes. Whatever the
+    /// zero / non-zero split of either, a limit derived from the twin's estimate must cover the
+    /// actual transaction.
     #[test]
-    fn wire_gas_accounts_for_pq_and_ecdsa_signature_gas() {
-        assert_eq!(wire_gas(&[], false, 0), (21_000, 21_000));
+    fn twin_estimate_limit_covers_actual_wire_gas_for_any_byte_composition() {
+        const LEN: usize = 1_000;
+        let compositions: [Vec<u8>; 3] = [
+            vec![0x00; LEN],
+            vec![0xff; LEN],
+            (0..LEN).map(|i| if i % 2 == 0 { 0x00 } else { 0xff }).collect(),
+        ];
+        for signature_gas in [0, ML_DSA_65_SIGNATURE_GAS] {
+            for is_create in [false, true] {
+                for twin_input in &compositions {
+                    for actual_input in &compositions {
+                        let twin = WireGas::new(twin_input, is_create, signature_gas);
+                        let actual = WireGas::new(actual_input, is_create, signature_gas);
+
+                        // An estimate that is exactly what the twin's own bytes require.
+                        let limit = gas_limit_from_twin_estimate(twin.pool_minimum(), twin, actual);
+                        assert!(limit >= actual.pool_minimum());
+                        assert!(limit >= twin.pool_minimum(), "the estimate is never lowered");
+
+                        // An estimate that also pays for execution: the actual transaction
+                        // must be left the same execution gas on top of its own intrinsic gas.
+                        for execution in [1, 30_000, 5_000_000] {
+                            let limit = gas_limit_from_twin_estimate(
+                                twin.intrinsic + execution,
+                                twin,
+                                actual,
+                            );
+                            assert!(limit >= actual.intrinsic + execution);
+                            assert!(limit >= actual.pool_minimum());
+                        }
+
+                        // The fallback for an actual ciphertext that is not known yet.
+                        let bound = WireGas::upper_bound(LEN, is_create, signature_gas);
+                        assert!(
+                            gas_limit_from_twin_estimate(twin.pool_minimum(), twin, bound) >= limit
+                        );
+                    }
+                }
+            }
+        }
+
+        // The two extremes, spelled out: a twin of zero bytes against an actual with none...
+        let zeros = WireGas::new(&[0x00; LEN], false, 0);
+        let non_zeros = WireGas::new(&[0xff; LEN], false, 0);
         assert_eq!(
-            wire_gas(&[], false, ML_DSA_65_SIGNATURE_GAS),
-            (21_000 + ML_DSA_65_SIGNATURE_GAS, 21_000 + ML_DSA_65_SIGNATURE_GAS)
+            gas_limit_from_twin_estimate(zeros.pool_minimum(), zeros, non_zeros),
+            non_zeros.pool_minimum()
         );
+        // ...and the reverse, where the estimate already exceeds what the actual bytes need.
+        assert_eq!(
+            gas_limit_from_twin_estimate(non_zeros.pool_minimum(), non_zeros, zeros),
+            non_zeros.pool_minimum()
+        );
+    }
+
+    /// The node's estimate already meters the signed input, so nothing is added on top of it
+    /// when the actual bytes cost what the twin's did.
+    #[test]
+    fn twin_estimate_limit_does_not_double_count_wire_gas() {
+        let twin_input: Vec<u8> = (0..1_000u32).map(|i| (i % 7) as u8).collect();
+        let mut actual_input = twin_input.clone();
+        actual_input.reverse();
+        for signature_gas in [0, ML_DSA_65_SIGNATURE_GAS] {
+            let twin = WireGas::new(&twin_input, false, signature_gas);
+            let actual = WireGas::new(&actual_input, false, signature_gas);
+            assert_eq!(twin, actual);
+
+            let estimate = twin.pool_minimum() + 250_000;
+            assert_eq!(gas_limit_from_twin_estimate(estimate, twin, actual), estimate);
+        }
+
+        // Only the difference in intrinsic gas is added when the bytes do differ: 10 bytes
+        // turning from zero to non-zero cost 10 * (16 - 4).
+        let twin = WireGas::new(&[0x00; 100], false, 0);
+        let mut actual_input = [0x00; 100];
+        actual_input[..10].fill(0xff);
+        let actual = WireGas::new(&actual_input, false, 0);
+        assert_eq!(gas_limit_from_twin_estimate(1_000_000, twin, actual), 1_000_000 + 120);
+    }
+
+    /// When the estimate is below what the pool requires, the limit is the pool minimum of the
+    /// scheme that signs: ML-DSA-65 costs exactly its signature gas more than ECDSA.
+    #[test]
+    fn twin_estimate_limit_pool_minimum_includes_the_signature_gas() {
+        let input = [0xab; 200];
+        let ecdsa = WireGas::new(&input, false, 0);
+        let pq = WireGas::new(&input, false, ML_DSA_65_SIGNATURE_GAS);
+
+        let ecdsa_limit = gas_limit_from_twin_estimate(0, ecdsa, ecdsa);
+        let pq_limit = gas_limit_from_twin_estimate(0, pq, pq);
+        assert_eq!(ecdsa_limit, ecdsa.pool_minimum());
+        assert_eq!(pq_limit, pq.pool_minimum());
+        assert_eq!(pq_limit - ecdsa_limit, ML_DSA_65_SIGNATURE_GAS);
     }
 }
