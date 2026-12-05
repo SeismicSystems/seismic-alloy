@@ -9,7 +9,7 @@ use alloy_signer_local::PrivateKeySigner;
 use seismic_alloy_consensus::{
     address_from_public_key, PqSignature, SeismicSignature, SEISMIC_TX_TYPE_ID,
 };
-use seismic_crypto::pq::{SignatureScheme, TxSignatureScheme, TxSigningKey};
+use seismic_crypto::pq::{MlDsa65, SignatureScheme};
 use std::sync::Arc;
 
 /// A transaction signer for the Seismic network (either ML-DSA-65 or ECDSA).
@@ -26,15 +26,15 @@ pub trait SeismicTxSigner: TxSigner<SeismicSignature> + Send + Sync {
 /// authorization lists.
 #[derive(Clone)]
 pub struct PqSigner {
-    signing_key: TxSigningKey,
+    signing_key: <MlDsa65 as SignatureScheme>::SigningKey,
     address: Address,
 }
 
 impl PqSigner {
     /// Derive the signer from a 32-byte seed. Same seed, same signer.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let signing_key = TxSignatureScheme::signing_key_from_seed(seed);
-        let address = address_from_public_key(&TxSignatureScheme::public_key(&signing_key));
+        let signing_key = MlDsa65::signing_key_from_seed(seed);
+        let address = address_from_public_key(&MlDsa65::public_key(&signing_key));
         Self { signing_key, address }
     }
 
