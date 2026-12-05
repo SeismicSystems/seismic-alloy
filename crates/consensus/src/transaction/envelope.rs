@@ -1,8 +1,8 @@
 //! Transaction envelope types and utilities
 use crate::{
-    InputDecryptionElements, InputDecryptionElementsError, SeismicSignature, SeismicSigned,
-    SeismicSignedTx, SeismicTxType, SeismicTypedTransaction, TxSeismic, TxSeismicElements,
-    TxSeismicMetadata,
+    supports_signature, InputDecryptionElements, InputDecryptionElementsError, SeismicSignature,
+    SeismicSigned, SeismicSignedTx, SeismicTxType, SeismicTypedTransaction, TxSeismic,
+    TxSeismicElements, TxSeismicMetadata,
 };
 use alloy_consensus::{
     transaction::{RlpEcdsaDecodableTx, RlpEcdsaEncodableTx},
@@ -224,8 +224,9 @@ impl TryFrom<SeismicSigned<SeismicTypedTransaction>> for SeismicTxEnvelope {
     type Error = alloy_rlp::Error;
 
     fn try_from(value: SeismicSigned<SeismicTypedTransaction>) -> Result<Self, Self::Error> {
+        let supported = supports_signature(value.tx(), value.signature());
         let (tx, sig, hash) = SeismicSignedTx::into_parts(value);
-        match tx {
+        let envelope = match tx {
             SeismicTypedTransaction::Legacy(tx_legacy) => match sig {
                 SeismicSignature::Ecdsa(ecdsa) => {
                     Ok(Self::Legacy(Signed::new_unchecked(tx_legacy, ecdsa, hash)))
@@ -264,7 +265,15 @@ impl TryFrom<SeismicSigned<SeismicTypedTransaction>> for SeismicTxEnvelope {
                 }
                 Ok(Self::Seismic(Signed::new_unchecked(tx_seismic, sig, hash)))
             }
+        }?;
+        // The arms above name the type and shape violations. What is left is the widths: the
+        // ML-DSA-65 public key and signature, and a seismic transaction's encapsulated key.
+        if !supported {
+            return Err(alloy_rlp::Error::Custom(
+                "signature or encapsulated key has an invalid length for this transaction",
+            ));
         }
+        Ok(envelope)
     }
 }
 
@@ -715,8 +724,27 @@ where
     }
 }
 
+impl SeismicTxEnvelope {
+    /// Whether the transaction may carry its signature on this chain ([`supports_signature`]).
+    ///
+    /// RLP decoding already guarantees this. An envelope built another way (from JSON, or with
+    /// `into_signed`) is only checked here, so sender recovery calls it first.
+    fn has_supported_signature(&self) -> bool {
+        match self {
+            // These hold a plain ECDSA signature, which they always support.
+            Self::Legacy(_) | Self::Eip4844(_) | Self::Eip7702(_) => true,
+            Self::Eip2930(tx) => supports_signature(self, tx.signature()),
+            Self::Eip1559(tx) => supports_signature(self, tx.signature()),
+            Self::Seismic(tx) => supports_signature(self, tx.signature()),
+        }
+    }
+}
+
 impl alloy_consensus::transaction::SignerRecoverable for SeismicTxEnvelope {
     fn recover_signer(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+        if !self.has_supported_signature() {
+            return Err(alloy_consensus::crypto::RecoveryError::new());
+        }
         match self {
             Self::Legacy(tx) => alloy_consensus::crypto::secp256k1::recover_signer(
                 tx.signature(),
@@ -737,6 +765,9 @@ impl alloy_consensus::transaction::SignerRecoverable for SeismicTxEnvelope {
     }
 
     fn recover_signer_unchecked(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+        if !self.has_supported_signature() {
+            return Err(alloy_consensus::crypto::RecoveryError::new());
+        }
         match self {
             Self::Legacy(tx) => alloy_consensus::crypto::secp256k1::recover_signer_unchecked(
                 tx.signature(),
@@ -947,7 +978,9 @@ mod serde_from {
         Eip4844: RlpEcdsaEncodableTx + Clone + serde::de::DeserializeOwned + serde::Serialize,
     {
         Tagged(TaggedTxEnvelope<Eip4844>),
-        #[serde(with = "alloy_consensus::transaction::signed_legacy_serde")]
+        // Rejects a present `type`: a typed transaction that failed to parse above (for example
+        // because of its signature) is an error, not a legacy transaction.
+        #[serde(with = "alloy_consensus::transaction::untagged_legacy_serde")]
         Untagged(Signed<TxLegacy>),
     }
 
@@ -1041,11 +1074,311 @@ mod serde_from {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::SignableTransaction;
-    use alloy_primitives::{Address, Signature, U256};
+    use crate::{address_from_public_key, PqSignature};
+    use alloy_consensus::transaction::SignerRecoverable;
+    use alloy_eips::eip7702::Authorization;
+    use alloy_primitives::{keccak256, Address, Signature, U256};
+    use seismic_crypto::pq::{SignatureScheme, TxSignatureScheme, TxSigningKey};
 
     #[cfg(feature = "serde")]
     use alloy_primitives::hex;
+
+    fn pq_signing_key() -> TxSigningKey {
+        TxSignatureScheme::signing_key_from_seed(&[7u8; 32])
+    }
+
+    fn pq_address() -> Address {
+        address_from_public_key(&TxSignatureScheme::public_key(&pq_signing_key()))
+    }
+
+    fn pq_sign(tx: &impl SignableTransaction<SeismicSignature>) -> SeismicSignature {
+        SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &tx.signature_hash())
+    }
+
+    fn sample_seismic() -> TxSeismic {
+        TxSeismic {
+            chain_id: 5124,
+            nonce: 1,
+            gas_price: 10,
+            gas_limit: 120_000,
+            ..Default::default()
+        }
+    }
+
+    fn sample_seismic_with_auth_list() -> TxSeismic {
+        let auth = Authorization {
+            chain_id: U256::from(5124),
+            address: Address::repeat_byte(0x11),
+            nonce: 0,
+        };
+        let mut tx = sample_seismic();
+        tx.authorization_list.push(SignedAuthorization::new_unchecked(
+            auth,
+            0,
+            U256::from(1),
+            U256::from(1),
+        ));
+        tx
+    }
+
+    fn sample_seismic_with_bad_kem_key() -> TxSeismic {
+        let mut tx = sample_seismic();
+        tx.seismic_elements.encapsulated_key = Bytes::from_static(&[1, 2, 3]);
+        tx
+    }
+
+    fn sample_eip1559() -> TxEip1559 {
+        TxEip1559 { chain_id: 5124, nonce: 7, gas_limit: 21_000, ..Default::default() }
+    }
+
+    fn sample_eip2930() -> TxEip2930 {
+        TxEip2930 {
+            chain_id: 5124,
+            nonce: 3,
+            gas_price: 10,
+            gas_limit: 21_000,
+            ..Default::default()
+        }
+    }
+
+    fn sample_legacy() -> TxLegacy {
+        TxLegacy {
+            chain_id: Some(5124),
+            nonce: 5,
+            gas_price: 20_000_000_000,
+            gas_limit: 21_000,
+            ..Default::default()
+        }
+    }
+
+    fn assert_recovery_fails(envelope: &SeismicTxEnvelope) {
+        assert!(envelope.recover_signer().is_err());
+        assert!(envelope.recover_signer_unchecked().is_err());
+    }
+
+    /// A legacy transaction held as `SeismicSigned<SeismicTypedTransaction>` has the canonical
+    /// Ethereum encoding (`v` as 27/28/EIP-155) and a hash that matches it.
+    #[test]
+    fn legacy_ecdsa_signed_typed_transaction_matches_standard_ethereum() {
+        let sig = Signature::test_signature();
+        let std_signed = SignableTransaction::<Signature>::into_signed(sample_legacy(), sig);
+        let mut std_buf = Vec::new();
+        std_signed.eip2718_encode(&mut std_buf);
+
+        let signed = SeismicSigned::<SeismicTypedTransaction>::new_unhashed(
+            sample_legacy().into(),
+            SeismicSignature::Ecdsa(sig),
+        );
+        let mut buf = Vec::new();
+        SeismicSignedTx::eip2718_encode(&signed, &mut buf);
+        assert_eq!(buf, std_buf);
+        assert_eq!(SeismicSignedTx::eip2718_encoded_length(&signed), std_buf.len());
+        assert_eq!(*signed.hash(), keccak256(&buf));
+        assert_eq!(signed.hash(), std_signed.hash());
+
+        let decoded = <SeismicTxEnvelope>::decode_2718(&mut buf.as_slice()).unwrap();
+        assert_eq!(decoded, SeismicTxEnvelope::Legacy(std_signed));
+        assert_eq!(SeismicTxEnvelope::try_from(signed).unwrap(), decoded);
+    }
+
+    /// The typed variants are unchanged: the enum-held form encodes and hashes exactly like the
+    /// envelope.
+    #[test]
+    fn typed_ecdsa_signed_typed_transaction_matches_envelope() {
+        let sig = Signature::test_signature();
+        let envelopes: [SeismicTxEnvelope; 3] = [
+            SignableTransaction::<Signature>::into_signed(sample_eip2930(), sig).into(),
+            SignableTransaction::<Signature>::into_signed(sample_eip1559(), sig).into(),
+            SignableTransaction::<Signature>::into_signed(sample_seismic(), sig).into(),
+        ];
+        for envelope in envelopes {
+            let signed = SeismicSigned::<SeismicTypedTransaction>::from(envelope.clone());
+            let signed = SeismicSigned::<SeismicTypedTransaction>::new_unhashed(
+                signed.tx().clone(),
+                signed.signature().clone(),
+            );
+            let mut buf = Vec::new();
+            SeismicSignedTx::eip2718_encode(&signed, &mut buf);
+            assert_eq!(buf, envelope.encoded_2718());
+            assert_eq!(SeismicSignedTx::eip2718_encoded_length(&signed), buf.len());
+            assert_eq!(*signed.hash(), envelope.tx_hash());
+            assert_eq!(*signed.hash(), keccak256(&buf));
+        }
+    }
+
+    /// Recovery enforces the admission rules itself, so an envelope that did not come from RLP
+    /// (built with `into_signed`, or deserialized from JSON) cannot yield a sender for a
+    /// signature its transaction is not allowed to carry.
+    #[test]
+    fn recover_signer_rejects_unsupported_signatures() {
+        // ML-DSA-65 on a 0x4A with a non-empty authorization list.
+        let tx = sample_seismic_with_auth_list();
+        let sig = pq_sign(&tx);
+        let pq_with_auth = SeismicTxEnvelope::Seismic(tx.clone().into_signed(sig));
+        assert_recovery_fails(&pq_with_auth);
+
+        // The same transaction signed with ECDSA is fine.
+        let ecdsa_with_auth = SeismicTxEnvelope::Seismic(
+            tx.into_signed(SeismicSignature::Ecdsa(Signature::test_signature())),
+        );
+        assert!(ecdsa_with_auth.recover_signer().is_ok());
+        assert!(ecdsa_with_auth.recover_signer_unchecked().is_ok());
+
+        // A 0x4A whose `encapsulated_key` is not an ML-KEM-768 ciphertext, under either scheme.
+        let tx = sample_seismic_with_bad_kem_key();
+        let sig = pq_sign(&tx);
+        assert_recovery_fails(&SeismicTxEnvelope::Seismic(tx.clone().into_signed(sig)));
+        assert_recovery_fails(&SeismicTxEnvelope::Seismic(
+            tx.into_signed(SeismicSignature::Ecdsa(Signature::test_signature())),
+        ));
+
+        // An ML-DSA-65 signature with the wrong key/signature widths.
+        let tx = sample_eip1559();
+        assert_recovery_fails(&SeismicTxEnvelope::Eip1559(
+            tx.clone().into_signed(SeismicSignature::dummy_ml_dsa65()),
+        ));
+
+        // Valid ML-DSA-65 transactions still recover.
+        let sig = pq_sign(&tx);
+        let envelope = SeismicTxEnvelope::Eip1559(tx.into_signed(sig));
+        assert_eq!(envelope.recover_signer().unwrap(), pq_address());
+        assert_eq!(envelope.recover_signer_unchecked().unwrap(), pq_address());
+        let tx = sample_eip2930();
+        let sig = pq_sign(&tx);
+        let envelope = SeismicTxEnvelope::Eip2930(tx.into_signed(sig));
+        assert_eq!(envelope.recover_signer().unwrap(), pq_address());
+        let tx = sample_seismic();
+        let sig = pq_sign(&tx);
+        let envelope = SeismicTxEnvelope::Seismic(tx.into_signed(sig));
+        assert_eq!(envelope.recover_signer().unwrap(), pq_address());
+        assert_eq!(envelope.recover_signer_unchecked().unwrap(), pq_address());
+
+        // ECDSA-only variants are unaffected.
+        let legacy: SeismicTxEnvelope = SignableTransaction::<Signature>::into_signed(
+            sample_legacy(),
+            Signature::test_signature(),
+        )
+        .into();
+        assert!(legacy.recover_signer().is_ok());
+    }
+
+    /// The JSON path does not validate admission (the envelope's serde is infallible past field
+    /// parsing), so recovery has to.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn recover_signer_rejects_pq_seismic_with_auth_list_from_json() {
+        let tx = sample_seismic_with_auth_list();
+        let sig = pq_sign(&tx);
+        let envelope: SeismicTxEnvelope = SeismicTxEnvelope::Seismic(tx.into_signed(sig));
+        let json = serde_json::to_value(envelope).unwrap();
+
+        let envelope: SeismicTxEnvelope = serde_json::from_value(json).unwrap();
+        assert!(envelope.signature().is_pq());
+        assert_eq!(envelope.authorization_list().map(<[_]>::len), Some(1));
+        assert_recovery_fails(&envelope);
+    }
+
+    #[test]
+    fn try_from_signed_typed_transaction_enforces_admission_rules() {
+        fn convert(
+            tx: impl Into<SeismicTypedTransaction>,
+            sig: SeismicSignature,
+        ) -> Result<SeismicTxEnvelope, alloy_rlp::Error> {
+            SeismicSigned::<SeismicTypedTransaction>::new_unhashed(tx.into(), sig).try_into()
+        }
+        let ecdsa = || SeismicSignature::Ecdsa(Signature::test_signature());
+
+        // ML-DSA-65 with the wrong key/signature widths.
+        assert!(convert(sample_eip1559(), SeismicSignature::dummy_ml_dsa65()).is_err());
+        assert!(convert(sample_eip2930(), SeismicSignature::dummy_ml_dsa65()).is_err());
+        assert!(convert(sample_seismic(), SeismicSignature::dummy_ml_dsa65()).is_err());
+        let full = pq_sign(&sample_eip1559());
+        let pq = full.as_ml_dsa65().unwrap();
+        let short_sig = PqSignature::new(pq.public_key().clone(), pq.signature().slice(1..));
+        assert!(convert(sample_eip1559(), short_sig.into()).is_err());
+        let short_key = PqSignature::new(pq.public_key().slice(1..), pq.signature().clone());
+        assert!(convert(sample_eip1559(), short_key.into()).is_err());
+
+        // A 0x4A whose `encapsulated_key` is not an ML-KEM-768 ciphertext, under either scheme.
+        let bad_kem = sample_seismic_with_bad_kem_key();
+        assert!(convert(bad_kem.clone(), pq_sign(&bad_kem)).is_err());
+        assert!(convert(bad_kem, ecdsa()).is_err());
+
+        // ML-DSA-65 on a type or shape that cannot carry it.
+        assert!(convert(sample_legacy(), pq_sign(&sample_legacy())).is_err());
+        let with_auth = sample_seismic_with_auth_list();
+        assert!(convert(with_auth.clone(), pq_sign(&with_auth)).is_err());
+
+        // Everything admissible still converts.
+        assert!(convert(sample_legacy(), ecdsa()).unwrap().is_legacy());
+        assert!(convert(sample_eip2930(), ecdsa()).unwrap().is_eip2930());
+        assert!(convert(sample_eip2930(), pq_sign(&sample_eip2930())).unwrap().is_eip2930());
+        assert!(convert(sample_eip1559(), ecdsa()).unwrap().is_eip1559());
+        assert!(convert(sample_eip1559(), full).unwrap().is_eip1559());
+        assert!(convert(sample_seismic(), ecdsa()).unwrap().as_seismic().is_some());
+        assert!(convert(sample_seismic(), pq_sign(&sample_seismic()))
+            .unwrap()
+            .as_seismic()
+            .is_some());
+        assert!(convert(with_auth, ecdsa()).unwrap().as_seismic().is_some());
+    }
+
+    /// A typed transaction whose signature fails to parse must be an error, not a legacy
+    /// transaction with a zero ECDSA signature and the typed fields dropped.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn typed_json_with_bad_signature_is_not_retyped_as_legacy() {
+        let tx = sample_eip2930();
+        let sig = pq_sign(&tx);
+        let eip2930 = SeismicTxEnvelope::Eip2930(tx.into_signed(sig));
+        let tx = sample_seismic();
+        let sig = pq_sign(&tx);
+        let seismic = SeismicTxEnvelope::Seismic(tx.into_signed(sig));
+
+        for envelope in [eip2930, seismic] {
+            let json = serde_json::to_value(&envelope).unwrap();
+            assert_eq!(
+                serde_json::from_value::<SeismicTxEnvelope>(json.clone()).unwrap(),
+                envelope
+            );
+
+            // A scheme this build does not know.
+            let mut unknown_scheme = json.clone();
+            unknown_scheme["signatureScheme"] = "fn-dsa-1024".into();
+            assert!(serde_json::from_value::<SeismicTxEnvelope>(unknown_scheme).is_err());
+
+            // A scheme without its public key.
+            let mut no_public_key = json.clone();
+            no_public_key.as_object_mut().unwrap().remove("publicKey");
+            assert!(serde_json::from_value::<SeismicTxEnvelope>(no_public_key).is_err());
+        }
+    }
+
+    /// The untagged fallback still accepts what it is for: a legacy transaction with no `type`.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn untagged_legacy_json_still_deserializes() {
+        let legacy: SeismicTxEnvelope = SignableTransaction::<Signature>::into_signed(
+            sample_legacy(),
+            Signature::test_signature(),
+        )
+        .into();
+        let mut json = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(json["type"], "0x0");
+        assert_eq!(serde_json::from_value::<SeismicTxEnvelope>(json.clone()).unwrap(), legacy);
+
+        json.as_object_mut().unwrap().remove("type");
+        assert_eq!(serde_json::from_value::<SeismicTxEnvelope>(json).unwrap(), legacy);
+
+        // Typed ECDSA JSON is unchanged.
+        let typed: SeismicTxEnvelope = SignableTransaction::<Signature>::into_signed(
+            sample_eip1559(),
+            Signature::test_signature(),
+        )
+        .into();
+        let json = serde_json::to_value(&typed).unwrap();
+        assert_eq!(serde_json::from_value::<SeismicTxEnvelope>(json).unwrap(), typed);
+    }
 
     #[test]
     #[cfg(feature = "serde")]
