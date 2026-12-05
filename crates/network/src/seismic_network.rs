@@ -143,7 +143,10 @@ impl SeismicNetwork for SeismicReth {
     }
 
     fn is_seismic_tx_type(ty: Self::TxType) -> bool {
-        matches!(ty, Self::TxType::Seismic)
+        match ty {
+            Self::TxType::Seismic => true,
+            _ => false,
+        }
     }
 
     fn extract_seismic_metadata(
@@ -257,7 +260,10 @@ impl SeismicNetwork for SeismicFoundry {
     }
 
     fn is_seismic_tx_type(ty: Self::TxType) -> bool {
-        ty.0 == SEISMIC_TX_TYPE_ID
+        match ty.0 {
+            SEISMIC_TX_TYPE_ID => true,
+            _ => false,
+        }
     }
 
     fn extract_seismic_metadata(
