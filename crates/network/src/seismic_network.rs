@@ -53,7 +53,8 @@ where
     ) -> Option<seismic_alloy_consensus::TxSeismicMetadata>;
 
     /// Convert an EIP-712 signed seismic envelope to a [`TypedDataRequest`].
-    /// Returns None if the envelope is not a seismic transaction or not EIP-712.
+    /// Returns None for envelopes that must travel as bytes, including EIP-712 transactions
+    /// with authorization tuples. Typed data commits only to their hash.
     fn to_typed_data_request(envelope: &Self::TxEnvelope) -> Option<TypedDataRequest>;
 }
 
@@ -159,7 +160,9 @@ impl SeismicNetwork for SeismicReth {
 
     fn to_typed_data_request(envelope: &Self::TxEnvelope) -> Option<TypedDataRequest> {
         match envelope {
-            SeismicTxEnvelope::Seismic(signed_tx) if signed_tx.tx().is_eip712() => {
+            SeismicTxEnvelope::Seismic(signed_tx)
+                if signed_tx.tx().is_eip712() && signed_tx.tx().authorization_list.is_empty() =>
+            {
                 Some(signed_tx.clone().into())
             }
             _ => None,

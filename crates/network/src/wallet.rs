@@ -502,12 +502,14 @@ mod tests {
         let tx_seismic = SeismicTypedTransaction::Seismic(TxSeismic {
             chain_id: 5124,
             gas_limit: 100_000,
+            seismic_elements: TxSeismicElements { message_version: 2, ..Default::default() },
             authorization_list: vec![auth],
             ..Default::default()
         });
         let env = wallet.sign_transaction_from(addr, tx_seismic).await.unwrap();
         assert!(env.signature().is_ecdsa());
         assert_eq!(env.recover_signer().unwrap(), addr);
+        assert!(SeismicReth::to_typed_data_request(&env).is_none());
     }
 
     #[tokio::test]
