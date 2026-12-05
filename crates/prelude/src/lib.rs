@@ -6,3 +6,6 @@
 pub mod client;
 pub mod foundry;
 pub mod reth;
+
+#[cfg(test)]
+mod tests;
