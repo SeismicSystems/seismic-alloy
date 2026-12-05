@@ -18,8 +18,8 @@ workspace = true
 seismic-crypto.workspace = true
 
 alloy-eips = { workspace = true, features = ["kzg-sidecar"] }
-alloy-primitives = { workspace = true, features = ["rlp", "seismic"] }
-alloy-consensus.workspace = true
+alloy-primitives = { workspace = true, features = ["rlp", "seismic", "k256"] }
+alloy-consensus = { workspace = true, features = ["k256"] }
 alloy-rlp.workspace = true
 alloy-serde = { workspace = true, optional = true }
 alloy-rpc-types-eth = { workspace = true, optional = true }
@@ -67,7 +67,8 @@ serde_json.workspace = true
 alloy-signer.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 arbitrary = { workspace = true, features = ["derive"]}
-alloy-primitives = { workspace = true, features = ["rlp", "arbitrary", "seismic"] }
+alloy-consensus = { workspace = true, features = ["arbitrary", "k256"] }
+alloy-primitives = { workspace = true, features = ["rlp", "arbitrary", "seismic", "k256"] }
 alloy-dyn-abi = { workspace = true, features = ["eip712", "arbitrary", "seismic"] }
 
 [features]
