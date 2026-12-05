@@ -45,7 +45,7 @@ use crate::transaction::{Decodable712, Eip712Result, TypedDataRequest};
     feature = "serde",
     serde(
         into = "serde_from::TaggedTxEnvelope<Eip4844>",
-        from = "serde_from::MaybeTaggedTxEnvelope<Eip4844>"
+        try_from = "serde_from::EnvelopeJson<Eip4844>"
     )
 )]
 pub enum SeismicTxEnvelope<Eip4844 = TxEip4844>
@@ -968,6 +968,79 @@ mod serde_from {
     //! [`MaybeTaggedTxEnvelope`].
     use super::*;
 
+    use alloy_consensus::transaction::TxHashable;
+    use serde::{de::IgnoredAny, Deserialize, Deserializer};
+
+    // Look for explicit PQ fields independently of the ECDSA-only variants, whose
+    // upstream deserializers would otherwise discard them as unknown fields.
+    #[derive(Deserialize)]
+    #[serde(bound(
+        deserialize = "Eip4844: serde::de::DeserializeOwned + RlpEcdsaEncodableTx + Clone + serde::Serialize"
+    ))]
+    pub(crate) struct EnvelopeJson<Eip4844>
+    where
+        Eip4844: RlpEcdsaEncodableTx + Clone + serde::de::DeserializeOwned + serde::Serialize,
+    {
+        #[serde(flatten)]
+        envelope: MaybeTaggedTxEnvelope<Eip4844>,
+        #[serde(flatten)]
+        pq: PqFields,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PqFields {
+        #[serde(default, deserialize_with = "present")]
+        signature_scheme: bool,
+        #[serde(default, deserialize_with = "present")]
+        pq_public_key: bool,
+        #[serde(default, deserialize_with = "present")]
+        pq_signature: bool,
+    }
+
+    fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        IgnoredAny::deserialize(deserializer).map(|_| true)
+    }
+
+    impl<Eip4844> TryFrom<EnvelopeJson<Eip4844>> for SeismicTxEnvelope<Eip4844>
+    where
+        Eip4844: RlpEcdsaEncodableTx
+            + RlpEcdsaDecodableTx
+            + Clone
+            + serde::de::DeserializeOwned
+            + serde::Serialize
+            + SignableTransaction<Signature>,
+    {
+        type Error = &'static str;
+
+        fn try_from(value: EnvelopeJson<Eip4844>) -> Result<Self, Self::Error> {
+            let envelope: Self = value.envelope.into();
+            if let Self::Seismic(signed) = &envelope {
+                if !supports_signature(signed.tx(), signed.signature()) {
+                    return Err("unsupported signature or encapsulated key for seismic transaction");
+                }
+            }
+            if value.pq.signature_scheme || value.pq.pq_public_key || value.pq.pq_signature {
+                let expected = match &envelope {
+                    Self::Eip2930(signed) if signed.signature().is_pq() => {
+                        TxHashable::tx_hash(signed.tx(), signed.signature())
+                    }
+                    Self::Eip1559(signed) if signed.signature().is_pq() => {
+                        TxHashable::tx_hash(signed.tx(), signed.signature())
+                    }
+                    Self::Seismic(signed) if signed.signature().is_pq() => {
+                        TxHashable::tx_hash(signed.tx(), signed.signature())
+                    }
+                    _ => return Err("PQ fields require an admissible post-quantum signature"),
+                };
+                if expected != envelope.tx_hash() {
+                    return Err("PQ transaction hash differs from its signed encoding");
+                }
+            }
+            Ok(envelope)
+        }
+    }
+
     #[derive(Debug, serde::Deserialize)]
     #[serde(bound(
         deserialize = "Eip4844: serde::de::DeserializeOwned + RlpEcdsaEncodableTx + Clone + serde::Serialize"
@@ -1262,20 +1335,30 @@ mod tests {
         assert!(legacy.recover_signer().is_ok());
     }
 
-    /// The JSON path does not validate admission (the envelope's serde is infallible past field
-    /// parsing), so recovery has to.
     #[cfg(feature = "serde")]
     #[test]
-    fn recover_signer_rejects_pq_seismic_with_auth_list_from_json() {
+    fn json_requires_admissible_pq_fields_and_an_authentic_hash() {
         let tx = sample_seismic_with_auth_list();
         let sig = pq_sign(&tx);
         let envelope: SeismicTxEnvelope = SeismicTxEnvelope::Seismic(tx.into_signed(sig));
         let json = serde_json::to_value(envelope).unwrap();
+        assert!(serde_json::from_value::<SeismicTxEnvelope>(json).is_err());
 
-        let envelope: SeismicTxEnvelope = serde_json::from_value(json).unwrap();
-        assert!(envelope.signature().is_pq());
-        assert_eq!(envelope.authorization_list().map(<[_]>::len), Some(1));
-        assert_recovery_fails(&envelope);
+        let tx = sample_eip1559();
+        let sig = pq_sign(&tx);
+        let envelope: SeismicTxEnvelope = SeismicTxEnvelope::Eip1559(tx.into_signed(sig));
+        let mut json = serde_json::to_value(envelope).unwrap();
+        json["hash"] = serde_json::json!(B256::ZERO);
+        assert!(serde_json::from_value::<SeismicTxEnvelope>(json).is_err());
+
+        let envelope: SeismicTxEnvelope = SignableTransaction::<Signature>::into_signed(
+            sample_legacy(),
+            Signature::test_signature(),
+        )
+        .into();
+        let mut json = serde_json::to_value(envelope).unwrap();
+        json["signatureScheme"] = serde_json::json!("ml-dsa-65");
+        assert!(serde_json::from_value::<SeismicTxEnvelope>(json).is_err());
     }
 
     #[test]
