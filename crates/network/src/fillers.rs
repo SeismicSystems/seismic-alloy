@@ -117,6 +117,11 @@ where
 /// filler signs the tx before sending to `eth_estimateGas` so the node can
 /// authenticate the sender. Without a wallet (RecommendedFillers default),
 /// falls back to the standard unsigned GasFiller.
+///
+/// What is signed for the estimate is a signed-read twin of the write, encrypted to the node.
+/// A node that predates ML-KEM-768 calldata encryption (see [`CalldataEncryption`]) cannot open
+/// one: a transparent write is then signed and estimated as itself, and a shielded write has no
+/// estimate.
 #[derive(Clone, Debug)]
 pub struct SeismicGasFiller<N: SeismicNetwork>
 where
@@ -323,20 +328,38 @@ where
 
             // Set temporary gas fields so the tx is complete enough to sign
             tx_for_estimate.set_gas_limit(block_gas_limit);
+
+            let encryption = self.encryption.as_ref().ok_or_else(|| {
+                TransportErrorKind::custom_str("Encryption keys required for signed gas estimation")
+            })?;
+            let request: &SeismicTransactionRequest = tx_for_estimate.as_ref();
+            if !encryption.is_available() && !request.is_seismic() {
+                // A node that predates ML-KEM-768 calldata encryption cannot open a twin. A
+                // transparent write has nothing to encrypt: it is signed as it will be sent, so
+                // the node authenticates the sender and estimates the very transaction.
+                match &fees {
+                    GasFillable::Legacy { gas_price, .. } => {
+                        tx_for_estimate.set_gas_price(*gas_price)
+                    }
+                    GasFillable::Eip1559 { estimate, .. } => {
+                        tx_for_estimate.set_max_fee_per_gas(estimate.max_fee_per_gas);
+                        tx_for_estimate
+                            .set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
+                    }
+                }
+                let limit = estimate_signed(&client, wallet, tx_for_estimate).await?;
+                match &mut fees {
+                    GasFillable::Legacy { gas_limit, .. } |
+                    GasFillable::Eip1559 { gas_limit, .. } => *gas_limit = limit,
+                }
+                return GasFiller::fill(&self.inner, fees, tx).await;
+            }
             tx_for_estimate.set_gas_price(gas_price);
 
             // Nodes require a signed simulation to declare `signed_read = true`, and that flag
             // is bound into the AEAD's AAD, so the twin needs its own elements and its own
             // ciphertext. A fresh encryption nonce keeps it off the write's (key, nonce) pair.
-            let (encapsulated_key, shared_secret) = self
-                .encryption
-                .as_ref()
-                .ok_or_else(|| {
-                    TransportErrorKind::custom_str(
-                        "Encryption keys required for signed gas estimation",
-                    )
-                })?
-                .keys()?;
+            let (encapsulated_key, shared_secret) = encryption.keys()?;
             let (sender, twin_input) = {
                 let estimate: &mut SeismicTransactionRequest = tx_for_estimate.as_mut();
                 let elements = estimate.seismic_elements.clone().unwrap_or_else(|| {
@@ -370,16 +393,7 @@ where
                 (sender, encrypted)
             };
 
-            // Sign and send as bytes so the node can authenticate the sender
-            let envelope = tx_for_estimate
-                .build(wallet)
-                .await
-                .map_err(|e| TransportErrorKind::custom_str(&format!("{e:?}")))?;
-            let encoded_tx = Bytes::from(envelope.encoded_2718());
-            let gas: U256 = client.request("eth_estimateGas", (encoded_tx,)).await?;
-            let gas_limit: u64 = gas
-                .try_into()
-                .map_err(|_| TransportErrorKind::custom_str("Gas estimate exceeds u64::MAX"))?;
+            let gas_limit = estimate_signed(&client, wallet, tx_for_estimate).await?;
 
             let signature_gas =
                 if wallet.is_pq_signer(sender) { ML_DSA_65_SIGNATURE_GAS } else { 0 };
@@ -412,6 +426,23 @@ where
         }
         GasFiller::fill(&self.inner, fees, tx).await
     }
+}
+
+/// Signs `tx` and sends it to `eth_estimateGas` as bytes, so the node can authenticate the sender.
+async fn estimate_signed<N: SeismicNetwork>(
+    client: &RpcClient,
+    wallet: &SeismicWallet<N>,
+    tx: N::TransactionRequest,
+) -> TransportResult<u64>
+where
+    N::UnsignedTx: Send + Sync,
+{
+    let envelope =
+        tx.build(wallet).await.map_err(|e| TransportErrorKind::custom_str(&format!("{e:?}")))?;
+    let encoded_tx = Bytes::from(envelope.encoded_2718());
+    let gas: U256 = client.request("eth_estimateGas", (encoded_tx,)).await?;
+    gas.try_into()
+        .map_err(|_| TransportErrorKind::custom_str("Gas estimate exceeds u64::MAX").into())
 }
 
 /// Gas limit for a transaction from the node's `eth_estimateGas` of its signed-read twin.
