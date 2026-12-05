@@ -1,7 +1,7 @@
 //! Response decryption layer for Seismic signed providers.
 //!
 //! This module provides [`ResponseDecryptProvider`], a single wrapper that holds
-//! the crypto keys needed for response decryption. It sits on top of a
+//! the calldata encryption needed for response decryption. It sits on top of a
 //! [`FillProvider`] and is the only layer between user code and alloy's provider
 //! stack.
 use alloy_network::TransactionBuilder;
@@ -14,35 +14,32 @@ use alloy_transport::TransportResult;
 use seismic_alloy_consensus::InputDecryptionElements;
 
 use crate::SeismicProviderError;
-use seismic_alloy_network::seismic_network::SeismicNetwork;
+use seismic_alloy_network::{fillers::CalldataEncryption, seismic_network::SeismicNetwork};
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
+use seismic_crypto::pq::SharedSecret;
 
 use crate::{SeismicProviderExt, SignedProviderExt};
 
 /// Provider wrapper that adds response decryption for shielded reads.
 ///
-/// This is the only Seismic-specific provider wrapper. It holds:
-/// - A provider secret key (for ECDH-based decryption)
-/// - The TEE public key (fetched once at provider creation)
+/// This is the only Seismic-specific provider wrapper. It holds the secret
+/// encapsulated to the TEE public key at provider creation. If the node's key
+/// admitted none, signed reads fail before anything is sent (see
+/// [`CalldataEncryption`]) and everything else is delegated as usual.
 ///
 /// For unsigned providers (no decryption needed), use a bare `FillProvider` —
 /// no wrapper required.
 #[derive(Debug, Clone)]
 pub struct ResponseDecryptProvider<N, P> {
     inner: P,
-    provider_secret_key: seismic_crypto::secp256k1::SecretKey,
-    tee_pubkey: seismic_crypto::secp256k1::PublicKey,
+    encryption: CalldataEncryption,
     _network: std::marker::PhantomData<N>,
 }
 
 impl<N, P> ResponseDecryptProvider<N, P> {
     /// Create a new response-decrypting provider.
-    pub fn new(
-        inner: P,
-        provider_secret_key: seismic_crypto::secp256k1::SecretKey,
-        tee_pubkey: seismic_crypto::secp256k1::PublicKey,
-    ) -> Self {
-        Self { inner, provider_secret_key, tee_pubkey, _network: std::marker::PhantomData }
+    pub const fn new(inner: P, encryption: CalldataEncryption) -> Self {
+        Self { inner, encryption, _network: std::marker::PhantomData }
     }
 }
 
@@ -88,16 +85,15 @@ where
 // SignedProviderExt impl — fills, sends, and decrypts
 // ---------------------------------------------------------------------------
 
-/// Helper: decrypt a response using seismic metadata and crypto keys.
+/// Helper: decrypt a response using seismic metadata and the shared secret.
 fn decrypt_response(
     output: &Bytes,
     metadata: &seismic_alloy_consensus::TxSeismicMetadata,
-    tee_pubkey: &seismic_crypto::secp256k1::PublicKey,
-    provider_secret_key: &seismic_crypto::secp256k1::SecretKey,
+    shared_secret: &SharedSecret,
 ) -> TransportResult<Bytes> {
     metadata
         .seismic_elements
-        .client_decrypt(output, tee_pubkey, provider_secret_key, metadata)
+        .client_decrypt(output, shared_secret, metadata)
         .map_err(|e| SeismicProviderError::Decryption(format!("{e:?}")).into_transport())
 }
 
@@ -151,6 +147,9 @@ where
                     return self.call(builder).await;
                 }
 
+                // The response could not be decrypted, so do not send the read at all
+                let (_, shared_secret) = self.encryption.keys()?;
+
                 // Mark as signed_read before filling
                 let modified_req = seismic_req.clone().with_signed_read();
                 let modified_builder: N::TransactionRequest = modified_req.into();
@@ -177,19 +176,15 @@ where
                 let output = raw_seismic_call(self.inner.root(), filled_tx).await?;
 
                 // Decrypt the response
-                decrypt_response(&output, &metadata, &self.tee_pubkey, &self.provider_secret_key)
+                decrypt_response(&output, &metadata, shared_secret)
             }
             SendableTx::Envelope(envelope) => {
                 // Envelope passed directly — try to extract seismic metadata
                 if let Some(metadata) = N::extract_seismic_metadata(&envelope) {
+                    let (_, shared_secret) = self.encryption.keys()?;
                     let output =
                         raw_seismic_call(self.inner.root(), SendableTx::Envelope(envelope)).await?;
-                    decrypt_response(
-                        &output,
-                        &metadata,
-                        &self.tee_pubkey,
-                        &self.provider_secret_key,
-                    )
+                    decrypt_response(&output, &metadata, shared_secret)
                 } else {
                     // Not a seismic envelope, pass through
                     raw_seismic_call(self.inner.root(), SendableTx::Envelope(envelope)).await
@@ -231,17 +226,13 @@ where
 /// Layer that wraps a provider with [`ResponseDecryptProvider`].
 #[derive(Debug, Clone)]
 pub struct ResponseDecryptLayer {
-    provider_secret_key: seismic_crypto::secp256k1::SecretKey,
-    tee_pubkey: seismic_crypto::secp256k1::PublicKey,
+    encryption: CalldataEncryption,
 }
 
 impl ResponseDecryptLayer {
     /// Create a new response decrypt layer.
-    pub fn new(
-        provider_secret_key: seismic_crypto::secp256k1::SecretKey,
-        tee_pubkey: seismic_crypto::secp256k1::PublicKey,
-    ) -> Self {
-        Self { provider_secret_key, tee_pubkey }
+    pub const fn new(encryption: CalldataEncryption) -> Self {
+        Self { encryption }
     }
 }
 
@@ -254,6 +245,6 @@ where
     type Provider = ResponseDecryptProvider<N, P>;
 
     fn layer(&self, inner: P) -> Self::Provider {
-        ResponseDecryptProvider::new(inner, self.provider_secret_key.clone(), self.tee_pubkey)
+        ResponseDecryptProvider::new(inner, self.encryption.clone())
     }
 }
