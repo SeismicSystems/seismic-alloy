@@ -1349,8 +1349,18 @@ mod tests {
 
             // A scheme without its public key.
             let mut no_public_key = json.clone();
-            no_public_key.as_object_mut().unwrap().remove("publicKey");
+            no_public_key.as_object_mut().unwrap().remove("pqPublicKey").unwrap();
             assert!(serde_json::from_value::<SeismicTxEnvelope>(no_public_key).is_err());
+
+            // The pre-rename keys (`publicKey`, `signature`) are not an alias: a typed
+            // transaction that uses them is an error, not a legacy or zero-signature one.
+            let mut old_keys = json.clone();
+            let object = old_keys.as_object_mut().unwrap();
+            let public_key = object.remove("pqPublicKey").unwrap();
+            let signature = object.remove("pqSignature").unwrap();
+            object.insert("publicKey".to_string(), public_key);
+            object.insert("signature".to_string(), signature);
+            assert!(serde_json::from_value::<SeismicTxEnvelope>(old_keys).is_err());
         }
     }
 
@@ -1544,8 +1554,11 @@ mod tests {
         assert_eq!(full_json["v"], "0x0");
         assert_eq!(full_json["yParity"], "0x0");
         assert_eq!(full_json["signatureScheme"], crate::ML_DSA_65_SCHEME_NAME);
-        assert!(full_json.get("publicKey").is_some());
-        assert!(full_json.get("signature").is_some());
+        assert!(full_json.get("pqPublicKey").is_some());
+        assert!(full_json.get("pqSignature").is_some());
+        // No bare `signature` key: ethers v6 parses one as an ECDSA signature and throws.
+        assert!(full_json.get("publicKey").is_none());
+        assert!(full_json.get("signature").is_none());
         assert_eq!(serde_json::from_value::<SeismicTxEnvelope>(full_json).unwrap(), full_env);
 
         // Eth-compat view preserves exact tx_hash while emitting ONLY zero sentinels
@@ -1557,9 +1570,9 @@ mod tests {
         assert_eq!(compat_json["s"], "0x0");
         assert_eq!(compat_json["v"], "0x0");
         assert_eq!(compat_json["yParity"], "0x0");
-        assert!(compat_json.get("signatureScheme").is_none());
-        assert!(compat_json.get("publicKey").is_none());
-        assert!(compat_json.get("signature").is_none());
+        for key in ["signatureScheme", "pqPublicKey", "pqSignature", "publicKey", "signature"] {
+            assert!(compat_json.get(key).is_none(), "redacted JSON must omit {key}");
+        }
 
         // ECDSA envelope is untouched by into_eth_compat
         let ecdsa_sig = Signature::test_signature();
