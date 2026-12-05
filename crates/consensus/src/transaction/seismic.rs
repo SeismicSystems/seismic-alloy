@@ -710,6 +710,24 @@ impl TxSeismic {
                 "Noncanonical TxSeismic signing schema".to_string(),
             ));
         }
+        if typed_data.domain != canonical.domain {
+            return Err(Eip712Error::DecodeError("Noncanonical TxSeismic signing domain".into()));
+        }
+        // Serde accepts quantity aliases. Compare EIP-712 digests when the JSON differs so
+        // equivalent numeric encodings work, but e.g. an absent commitment cannot be replaced.
+        if typed_data.message != canonical.message {
+            let supplied = typed_data
+                .eip712_signing_hash()
+                .map_err(|e| Eip712Error::DecodeError(e.to_string()))?;
+            let expected = canonical
+                .eip712_signing_hash()
+                .map_err(|e| Eip712Error::DecodeError(e.to_string()))?;
+            if supplied != expected {
+                return Err(Eip712Error::DecodeError(
+                    "Typed message differs from reconstructed transaction".into(),
+                ));
+            }
+        }
         Ok(tx)
     }
 
@@ -1378,6 +1396,20 @@ mod tests {
         assert_eq!(tx.to, TxKind::Call(Address::ZERO));
         assert_eq!(decoded.to, TxKind::Call(Address::ZERO));
         assert_eq!(decoded, tx);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn typed_request_commits_to_its_domain_and_authorization_list() {
+        let tx = TxSeismic { seismic_elements: TxSeismicElements::default(), ..Default::default() };
+        let mut data = tx.eip712_to_type_data();
+        assert_eq!(TxSeismic::eip712_decode(&data).unwrap(), tx);
+        data.domain.name = Some("Another application".into());
+        assert!(TxSeismic::eip712_decode(&data).is_err());
+
+        let mut data = tx.eip712_to_type_data();
+        data.message["authorizationListHash"] = serde_json::json!(B256::ZERO);
+        assert!(TxSeismic::eip712_decode(&data).is_err());
     }
 
     // Verify that isCreate=true with a non-zero `to` address is rejected.
