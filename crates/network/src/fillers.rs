@@ -666,6 +666,123 @@ mod tests {
     };
     use alloy_primitives::Address;
     use alloy_signer_local::PrivateKeySigner;
+    use alloy_transport::mock::Asserter;
+    use seismic_crypto::pq::TxIoKeypair;
+
+    /// The TEE key of a node that predates ML-KEM-768 calldata encryption: a compressed
+    /// secp256k1 point.
+    const SECP256K1_TEE_PUBKEY: [u8; 33] = [0x02; 33];
+
+    /// The gas the mocked node answers `eth_estimateGas` with.
+    const NODE_ESTIMATE: u64 = 54_321;
+
+    /// Has an ECDSA wallet's gas filler choose the gas limit of `request`. Returns the outcome
+    /// and whether the node was asked for an estimate.
+    fn estimated(
+        encryption: CalldataEncryption,
+        mut request: SeismicTransactionRequest,
+        fees: GasFillable,
+    ) -> (TransportResult<SeismicTransactionRequest>, bool) {
+        let pk: PrivateKeySigner =
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".parse().unwrap();
+        request.inner.from = Some(pk.address());
+        request.inner.nonce = Some(0);
+        request.inner.chain_id = Some(31337);
+        let filler = SeismicGasFiller::<SeismicReth>::new(
+            "http://localhost:8545".parse().unwrap(),
+            SeismicWallet::new(EcdsaSigner::new(pk)),
+        )
+        .with_encryption(encryption);
+
+        let node = Asserter::new();
+        node.push_success(&U256::from(NODE_ESTIMATE));
+        let pending = SignedEstimate {
+            block_hash: B256::repeat_byte(0x11),
+            block_number: 1,
+            base_fee: 1,
+            client: RpcClient::mocked(node.clone()),
+            plaintext: request.inner.input.input().cloned().unwrap_or_default(),
+        };
+        let filled = futures::executor::block_on(
+            filler.fill((fees, Some(pending)), SendableTx::Builder(request)),
+        )
+        .map(|filled| match filled {
+            SendableTx::Builder(request) => request,
+            SendableTx::Envelope(_) => panic!("expected a builder"),
+        });
+        let asked = node.read_q().is_empty();
+        (filled, asked)
+    }
+
+    fn tx_type(request: &SeismicTransactionRequest) -> u8 {
+        TransactionBuilder::<SeismicReth>::output_tx_type(request).into()
+    }
+
+    /// A node that predates ML-KEM-768 calldata encryption cannot open an estimate twin. A
+    /// transparent write is then estimated as the transaction it is, of the type it asks for.
+    #[test]
+    fn transparent_write_is_estimated_as_itself_without_calldata_encryption() {
+        let unavailable = || CalldataEncryption::for_tee_pubkey(&SECP256K1_TEE_PUBKEY);
+        let transfer = || SeismicTransactionRequest::default().to(Address::ZERO);
+
+        let fees = GasFillable::Legacy { gas_limit: 30_000_000, gas_price: 1 };
+        let (filled, asked) = estimated(unavailable(), transfer(), fees);
+        let filled = filled.unwrap();
+        assert!(asked);
+        assert_eq!(filled.inner.gas, Some(NODE_ESTIMATE));
+        assert!(filled.seismic_elements.is_none());
+        assert_eq!(tx_type(&filled), 0);
+
+        let mut eip1559 = transfer();
+        eip1559.inner.transaction_type = Some(2);
+        let fees = GasFillable::Eip1559 {
+            gas_limit: 30_000_000,
+            estimate: Eip1559Estimation { max_fee_per_gas: 2, max_priority_fee_per_gas: 1 },
+        };
+        let (filled, asked) = estimated(unavailable(), eip1559, fees);
+        let filled = filled.unwrap();
+        assert!(asked);
+        assert_eq!(filled.inner.gas, Some(NODE_ESTIMATE));
+        assert!(filled.seismic_elements.is_none());
+        assert_eq!(tx_type(&filled), 2);
+    }
+
+    /// A shielded write has no estimate without calldata encryption, and nothing is sent.
+    #[test]
+    fn shielded_write_is_not_estimated_without_calldata_encryption() {
+        let fees = GasFillable::Legacy { gas_limit: 30_000_000, gas_price: 1 };
+        let (filled, asked) = estimated(
+            CalldataEncryption::for_tee_pubkey(&SECP256K1_TEE_PUBKEY),
+            SeismicTransactionRequest::default().to(Address::ZERO).seismic(),
+            fees,
+        );
+
+        assert!(!asked);
+        let err = filled.unwrap_err().to_string();
+        let expected = format!(
+            "node is not ML-KEM-768 enabled (got {}-byte TEE key, expected {})",
+            SECP256K1_TEE_PUBKEY.len(),
+            TxKem::ENCAPSULATION_KEY_LEN
+        );
+        assert!(err.contains(&expected), "unexpected error: {err}");
+    }
+
+    /// With calldata encryption, a transparent write is still estimated through its twin.
+    #[test]
+    fn transparent_write_is_estimated_through_a_twin_with_calldata_encryption() {
+        let fees = GasFillable::Legacy { gas_limit: 30_000_000, gas_price: 1 };
+        let (filled, asked) = estimated(
+            CalldataEncryption::for_tee_pubkey(TxIoKeypair::well_known().public_key()),
+            SeismicTransactionRequest::default().to(Address::ZERO),
+            fees,
+        );
+
+        let filled = filled.unwrap();
+        assert!(asked);
+        assert_eq!(filled.inner.gas, Some(NODE_ESTIMATE));
+        assert!(filled.seismic_elements.is_none());
+        assert_eq!(tx_type(&filled), 0);
+    }
 
     /// Runs a plain request through the gas filler and returns the type it builds as.
     fn filled_tx_type<N: SeismicNetwork>(
