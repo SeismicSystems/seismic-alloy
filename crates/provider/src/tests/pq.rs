@@ -7,9 +7,8 @@
 //!
 //! None of this suite can pass against a node that predates ML-DSA-65 signatures.
 
-use crate::tests::{SigningMethod, SANVIL_PATH};
+use crate::tests::{test_anvil, SigningMethod};
 use alloy_network::NetworkWallet;
-use alloy_node_bindings::Anvil;
 use alloy_primitives::U256;
 use alloy_provider::Provider;
 use seismic_alloy_network::foundry::SeismicFoundry;
@@ -18,16 +17,16 @@ mod ml_dsa_65 {
     signing_method_tests!(crate::tests::SigningMethod::MlDsa65);
 }
 
-/// A post-quantum node funds the ML-DSA-65 accounts seeded from its dev keys. Every test of this
+/// A post-quantum node funds the ML-DSA-65 accounts on its PQ derivation path. Every test of this
 /// suite pays for gas from one of them.
 #[tokio::test]
 async fn test_dev_accounts_are_funded() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
     for index in 0..anvil.keys().len() {
-        let wallet = SigningMethod::MlDsa65.wallet(&anvil, index);
+        let wallet = SigningMethod::MlDsa65.wallet(index);
         let account = NetworkWallet::<SeismicFoundry>::default_signer_address(&wallet);
         let balance = provider.get_balance(account).await.unwrap();
         assert_ne!(balance, U256::ZERO, "ML-DSA-65 dev account {index} ({account}) has no funds");

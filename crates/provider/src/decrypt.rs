@@ -4,7 +4,7 @@
 //! the calldata encryption needed for response decryption. It sits on top of a
 //! [`FillProvider`] and is the only layer between user code and alloy's provider
 //! stack.
-use alloy_network::TransactionBuilder;
+use alloy_network::{eip2718::Encodable2718, TransactionBuilder};
 use alloy_primitives::Bytes;
 use alloy_provider::{
     fillers::{FillProvider, TxFiller},
@@ -105,7 +105,6 @@ async fn raw_seismic_call<N: SeismicNetwork>(
 where
     N::UnsignedTx: Send + Sync,
 {
-    use alloy_network::eip2718::Encodable2718;
     match tx {
         SendableTx::Builder(builder) => {
             let output: Bytes = root.client().request("eth_call", (builder,)).await?;
@@ -206,13 +205,17 @@ where
         // Extract TypedDataRequest from the signed envelope
         match filled {
             SendableTx::Envelope(ref envelope) => {
-                let typed_data_req = N::to_typed_data_request(envelope).ok_or_else(|| {
-                    SeismicProviderError::Eip712NotSeismicEnvelope.into_transport()
-                })?;
-
-                let tx_hash =
-                    self.client().request("eth_sendRawTransaction", (typed_data_req,)).await?;
-                Ok(PendingTransactionBuilder::new(self.root().clone(), tx_hash))
+                if let Some(request) = N::to_typed_data_request(envelope) {
+                    let hash = self.client().request("eth_sendRawTransaction", (request,)).await?;
+                    Ok(PendingTransactionBuilder::new(self.root().clone(), hash))
+                } else if N::extract_seismic_metadata(envelope)
+                    .is_some_and(|metadata| metadata.seismic_elements.message_version >= 2)
+                {
+                    // Typed data commits to the list hash; raw bytes also carry the tuples.
+                    self.send_raw_transaction(&envelope.encoded_2718()).await
+                } else {
+                    Err(SeismicProviderError::Eip712NotSeismicEnvelope.into_transport())
+                }
             }
             SendableTx::Builder(_) => Err(SeismicProviderError::Eip712GotBuilder.into_transport()),
         }

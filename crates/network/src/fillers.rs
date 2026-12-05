@@ -22,7 +22,11 @@ use seismic_alloy_consensus::{
     InputDecryptionElements, TxSeismicElements, WireGas, ML_DSA_65_SIGNATURE_GAS,
 };
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
-use seismic_crypto::pq::{Kem, SharedSecret, TxKem};
+use seismic_crypto::{
+    pq::{Kem, SharedSecret, TxKem},
+    AesKeyDomain,
+};
+use zeroize::Zeroizing;
 
 pub use alloy_provider::fillers::GasFiller;
 
@@ -513,14 +517,33 @@ impl SeismicElementsFiller {
         &self.encryption
     }
 
-    /// Check whether a transaction has already been encrypted by this filler.
-    ///
-    /// We detect this by comparing the `encapsulated_key` in the elements to ours.
-    /// Users never set it directly (it's produced by the filler's encapsulation),
-    /// so a match means we already ran.
-    fn is_encrypted(&self, tx: &SeismicTransactionRequest) -> bool {
-        let Ok((encapsulated_key, _)) = &self.encryption.0 else { return false };
-        tx.seismic_elements.as_ref().map_or(false, |e| e.encapsulated_key == *encapsulated_key)
+    // A caller can copy the public encapsulated key from an earlier transaction. Only a
+    // valid AEAD tag binds this input to this request and to the provider's secret.
+    fn is_encrypted(&self, tx: &SeismicTransactionRequest) -> TransportResult<bool> {
+        let (Some(elements), Ok((key, secret))) = (&tx.seismic_elements, &self.encryption.0) else {
+            return Ok(false);
+        };
+        if elements.encapsulated_key != *key {
+            return Ok(false);
+        }
+        let invalid = || {
+            TransportErrorKind::custom_str(
+                "input does not authenticate under the supplied encapsulated key",
+            )
+        };
+        let metadata = tx.metadata(tx.inner.from.ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let ciphertext = tx.inner.input.input().ok_or_else(invalid)?;
+        let _plaintext = Zeroizing::new(
+            secret
+                .decrypt_aead(
+                    AesKeyDomain::TxRequest,
+                    ciphertext,
+                    elements.get_enclave_nonce(),
+                    &metadata.encode_as_aad(),
+                )
+                .map_err(|_| invalid())?,
+        );
+        Ok(true)
     }
 }
 
@@ -551,7 +574,7 @@ where
                 return FillerControlFlow::Ready;
             }
 
-            if self.is_encrypted(seismic_tx) {
+            if matches!(self.is_encrypted(seismic_tx), Ok(true)) {
                 FillerControlFlow::Finished
             } else {
                 FillerControlFlow::Ready
@@ -579,7 +602,7 @@ where
         seismic_tx.validate_seismic_consistency().map_err(|e| TransportErrorKind::custom_str(e))?;
 
         // If encryption already happened (our encapsulated key is set), we're done
-        if seismic_tx.is_seismic() && self.is_encrypted(seismic_tx) {
+        if seismic_tx.is_seismic() && self.is_encrypted(seismic_tx)? {
             return Ok(None);
         }
 

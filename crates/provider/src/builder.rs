@@ -56,16 +56,13 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 /// Filler chain for signed providers:
-/// Wallet → (Nonce + ChainId) → SeismicElements → Gas
+/// (Nonce + ChainId) → SeismicElements → Gas → Wallet. Signing consumes the builder.
 type SignedFillers<N> = JoinFill<
     JoinFill<
-        JoinFill<
-            WalletFiller<SeismicWallet<N>>,
-            JoinFill<NonceFiller<SimpleNonceManager>, ChainIdFiller>,
-        >,
-        SeismicElementsFiller,
+        JoinFill<JoinFill<NonceFiller<SimpleNonceManager>, ChainIdFiller>, SeismicElementsFiller>,
+        SeismicGasFiller<N>,
     >,
-    SeismicGasFiller<N>,
+    WalletFiller<SeismicWallet<N>>,
 >;
 
 /// Filler chain for unsigned providers:
@@ -313,15 +310,15 @@ where
         let filler_chain = JoinFill::new(
             JoinFill::new(
                 JoinFill::new(
-                    WalletFiller::new(self.wallet),
                     JoinFill::new(
                         NonceFiller::<SimpleNonceManager>::simple(),
                         ChainIdFiller::default(),
                     ),
+                    seismic_filler,
                 ),
-                seismic_filler,
+                gas_filler,
             ),
-            gas_filler,
+            WalletFiller::new(self.wallet),
         );
 
         (filler_chain, encryption)
@@ -381,7 +378,7 @@ mod tests {
     use super::*;
     use crate::SignedProviderExt;
     use alloy_primitives::{Address, Bytes, B256};
-    use alloy_provider::{fillers::TxFiller, Provider, SendableTx};
+    use alloy_provider::{Provider, SendableTx};
     use alloy_signer_local::PrivateKeySigner;
     use alloy_transport::TransportError;
     use seismic_alloy_consensus::TxSeismicElements;
@@ -497,19 +494,34 @@ mod tests {
     #[tokio::test]
     async fn shielded_request_is_encrypted_with_an_ml_kem_tee_pubkey() {
         let tee = TxIoKeypair::well_known();
-        let filler = SeismicElementsFiller::with_tee_pubkey(tee.public_key());
         let provider = fill_provider(tee.public_key());
+        let SendableTx::Envelope(envelope) = provider.fill(shielded_request()).await.unwrap()
+        else {
+            panic!("expected a signed envelope")
+        };
+        let metadata = SeismicReth::extract_seismic_metadata(&envelope).unwrap();
+        let input = SeismicReth::get_envelope_input(&envelope);
+        assert_ne!(input.as_ref(), PLAINTEXT);
+        let plaintext = metadata.decrypt_request(tee.secret_key(), input).unwrap();
+        assert_eq!(plaintext, PLAINTEXT);
+    }
+
+    #[tokio::test]
+    async fn a_previous_encapsulation_does_not_mark_new_plaintext_as_encrypted() {
+        let tee = TxIoKeypair::well_known();
+        let provider = fill_provider(tee.public_key());
+        let SendableTx::Envelope(envelope) = provider.fill(shielded_request()).await.unwrap()
+        else {
+            panic!("expected a signed envelope")
+        };
         let mut request = shielded_request();
-        request.inner.from = Some(Address::repeat_byte(0x55));
-
-        let fillable =
-            TxFiller::<SeismicReth>::prepare(&filler, &provider, &request).await.unwrap();
-        let filled =
-            TxFiller::<SeismicReth>::fill(&filler, fillable, SendableTx::Builder(request)).await;
-
-        let SendableTx::Builder(request) = filled.unwrap() else { panic!("expected a builder") };
-        let (encapsulated_key, _) = filler.encryption().keys().unwrap();
-        assert_eq!(request.seismic_elements.unwrap().encapsulated_key, *encapsulated_key);
-        assert_ne!(request.inner.input.input().unwrap().as_ref(), PLAINTEXT);
+        request.seismic_elements =
+            Some(SeismicReth::extract_seismic_metadata(&envelope).unwrap().seismic_elements);
+        assert!(provider
+            .fill(request)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("input does not authenticate"));
     }
 }
