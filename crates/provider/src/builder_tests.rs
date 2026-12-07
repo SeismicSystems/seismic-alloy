@@ -32,7 +32,7 @@ fn fill_provider(
 ) -> FillProvider<SignedFillers<SeismicReth>, RootProvider<SeismicReth>, SeismicReth> {
     let url: reqwest::Url = NO_NODE.parse().unwrap();
     let (fillers, _) =
-        SeismicProviderBuilder::new().wallet(wallet()).signed_filler_chain(url.clone(), tee_pubkey);
+        SeismicProviderBuilder::new().wallet(wallet()).signed_filler_chain(tee_pubkey);
     ProviderBuilder::<_, _, SeismicReth>::default()
         .network::<SeismicReth>()
         .layer(fillers)
