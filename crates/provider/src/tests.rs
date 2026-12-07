@@ -545,7 +545,10 @@ async fn test_estimate_twin_encrypts_under_the_provider_pubkey(signing: SigningM
         SendableTx::Builder(builder) => builder.gas_limit(),
         SendableTx::Envelope(_) => None,
     };
-    assert_eq!(gas, Some(21001 + signing.signature_gas()), "expected the STOP recipient's gas");
+    // STOP uses no execution gas. For empty plaintext the filler budgets a 16-byte
+    // authentication tag at the EIP-7623 floor of 40 gas per nonzero byte.
+    let expected = 21_000 + 16 * 40 + signing.signature_gas();
+    assert_eq!(gas, Some(expected), "expected the encrypted call's gas floor");
 }
 
 async fn deploy_test_contract(
