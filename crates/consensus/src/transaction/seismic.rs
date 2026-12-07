@@ -848,7 +848,17 @@ impl TxSeismic {
 #[cfg(feature = "serde")]
 impl From<Signed<TxSeismic>> for TypedDataRequest {
     fn from(tx: Signed<TxSeismic>) -> Self {
-        TypedDataRequest { data: tx.tx().eip712_to_type_data(), signature: *tx.signature() }
+        TypedDataRequest {
+            data: tx.tx().eip712_to_type_data(),
+            signature: crate::SeismicSignature::Ecdsa(*tx.signature()),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<crate::SeismicSigned<TxSeismic>> for TypedDataRequest {
+    fn from(tx: crate::SeismicSigned<TxSeismic>) -> Self {
+        TypedDataRequest { data: tx.tx().eip712_to_type_data(), signature: tx.signature().clone() }
     }
 }
 
@@ -1336,7 +1346,7 @@ mod tests {
 
         let typed_data_request: TypedDataRequest = signed.into();
         assert_eq!(typed_data_request.data, tx.eip712_to_type_data());
-        assert_eq!(typed_data_request.signature, sig);
+        assert_eq!(typed_data_request.signature, crate::SeismicSignature::Ecdsa(sig));
     }
 
     #[cfg(feature = "serde")]

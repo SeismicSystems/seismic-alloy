@@ -14,8 +14,8 @@ pub use seismic_alloy_provider::{
     SeismicSignedProvider, SeismicUnsignedProvider, ShieldedCallExt, SignedProviderExt,
 };
 
-// Wallet
-pub use seismic_alloy_network::wallet::SeismicWallet;
+// Wallet & signers (PqSigner is the recommended default; EcdsaSigner wraps classical ECDSA signers)
+pub use seismic_alloy_network::wallet::{EcdsaSigner, PqSigner, SeismicWallet};
 
 // sol! macro
 pub use alloy_sol_types::sol;

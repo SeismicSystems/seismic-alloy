@@ -3,6 +3,13 @@
 //! All tests spawn a local sanvil (seismic-anvil) instance via `Anvil::at("sanvil").spawn()`.
 //! Requires `sanvil` on PATH (can install via `sfoundryup`).
 //!
+//! ## Suites
+//!
+//! Tests that sign are written once, as bodies taking a `SigningMethod`, and run by two suites:
+//! `classic` (`tests/classic.rs`, secp256k1 ECDSA) and `pq` (`tests/pq.rs`, ML-DSA-65). In each,
+//! `transparent::*` tests use no calldata encryption and `shielded::*` tests need a node with an
+//! ML-KEM-768 TEE key. Tests of the unsigned provider sign nothing and run once, here.
+//!
 //! ## Test sections
 //!
 //! 1. **Provider basics** — TEE pubkey, send tx, deploy contracts, seismic_call (signed & unsigned)
@@ -38,28 +45,137 @@ use alloy_node_bindings::{Anvil, AnvilInstance};
 use alloy_primitives::{address, hex, keccak256, Address, Bytes, FixedBytes, TxKind, B256, U256};
 use alloy_provider::{ext::AnvilApi, fillers::TxFiller, Provider, SendableTx};
 use alloy_rpc_types_eth::Filter;
-use alloy_signer_local::PrivateKeySigner;
+use alloy_signer_local::{coins_bip39::English, MnemonicBuilder};
 use alloy_sol_types::{sol, SolEvent};
 use futures_util::StreamExt;
-use seismic_alloy_consensus::SeismicReceiptEnvelope;
+use seismic_alloy_consensus::{SeismicReceiptEnvelope, ML_DSA_65_SIGNATURE_GAS};
 use seismic_alloy_network::{
     fillers::{SeismicElementsFiller, SeismicGasFiller},
     foundry::{builder::seismic_foundry_tx_builder, SeismicFoundry},
-    wallet::SeismicWallet,
+    wallet::{PqSigner, SeismicWallet},
 };
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
 
 /// Path to local sanvil binary for local testing
 const SANVIL_PATH: &str = "sanvil";
+const TEST_MNEMONIC: &str = "test test test test test test test test test test test junk";
+
+fn test_anvil() -> Anvil {
+    Anvil::at(SANVIL_PATH).mnemonic(TEST_MNEMONIC)
+}
+
+// ========================================================================
+// Signing methods — every test that signs is written once and run per method
+// ========================================================================
+
+/// How the wallet of a signed test signs.
+///
+/// The tests below that take one are bodies, not tests: [`signing_method_tests`] instantiates
+/// them for one method, and the `classic` and `pq` suites do so for the methods they cover.
+#[derive(Clone, Copy, Debug)]
+enum SigningMethod {
+    /// secp256k1 ECDSA with one of the node's dev keys.
+    Ecdsa,
+    /// ML-DSA-65 with the key seeded from one of the node's dev keys.
+    MlDsa65,
+}
+
+impl SigningMethod {
+    /// The dev account on the derivation path for this signing scheme.
+    fn wallet(self, index: usize) -> SeismicWallet<SeismicFoundry> {
+        let path = match self {
+            Self::Ecdsa => format!("m/44'/60'/0'/0/{index}"),
+            Self::MlDsa65 => format!("m/44'/5124'/0'/0'/{index}'"),
+        };
+        let key = MnemonicBuilder::<English>::default()
+            .phrase(TEST_MNEMONIC)
+            .derivation_path(path)
+            .unwrap()
+            .build()
+            .unwrap();
+        match self {
+            Self::Ecdsa => SeismicWallet::from_ecdsa_signer(key),
+            Self::MlDsa65 => SeismicWallet::from(PqSigner::from_seed(&key.to_bytes().0)),
+        }
+    }
+
+    /// Intrinsic gas a transaction pays for this method's signature.
+    const fn signature_gas(self) -> u64 {
+        match self {
+            Self::Ecdsa => 0,
+            Self::MlDsa65 => ML_DSA_65_SIGNATURE_GAS,
+        }
+    }
+}
+
+/// Instantiates the signed test bodies for one [`SigningMethod`], in two modules:
+///
+/// - `transparent`: no calldata encryption. Runs against any Seismic node that accepts the method's
+///   signatures, including one that predates ML-KEM-768 calldata encryption.
+/// - `shielded`: shielded writes and signed reads, which need a node with an ML-KEM-768 TEE key.
+///   Its `test_call_ext_eip712_*` tests sign `0x4A` as EIP-712 typed data, all others as raw RLP.
+macro_rules! signing_method_tests {
+    ($signing:expr) => {
+        mod transparent {
+            signing_method_tests!(@tests $signing;
+                test_send_transaction_with_empty_input,
+                test_send_transaction,
+                test_call_ext_transparent_call,
+                test_precompile_rng_different_per_tx,
+                test_legacy_tx_input_is_plaintext,
+                test_gas_estimation,
+            );
+        }
+
+        mod shielded {
+            signing_method_tests!(@tests $signing;
+                test_get_tee_pubkey,
+                test_seismic_signed_call,
+                test_send_seismic_transaction,
+                test_subscribe_to_events,
+                test_estimate_twin_encrypts_under_the_provider_pubkey,
+                test_call_ext_shielded_read,
+                test_call_ext_shielded_write_then_read,
+                test_call_ext_shielded_increment,
+                test_call_ext_shielded_read_write_read,
+                test_call_ext_transparent_send_then_shielded_read,
+                test_call_ext_security_params_expires_at,
+                test_call_ext_security_params_encryption_nonce,
+                test_call_ext_security_params_send,
+                test_call_ext_eip712_read,
+                test_call_ext_eip712_send,
+                test_call_ext_eip712_write_then_eip712_read,
+                test_seismic_call_with_expires_at,
+                test_seismic_send_with_expires_at,
+                test_call_ext_with_params_call,
+                test_call_ext_with_params_send,
+                test_precompile_aes_encrypt_decrypt,
+                test_seismic_tx_input_is_encrypted,
+                test_private_storage_enforcement,
+            );
+        }
+    };
+    (@tests $signing:expr; $($(#[$attr:meta])* $test:ident),* $(,)?) => {
+        $(
+            #[tokio::test]
+            $(#[$attr])*
+            async fn $test() {
+                crate::tests::$test($signing).await
+            }
+        )*
+    };
+}
+
+mod classic;
+mod pq;
 
 // ========================================================================
 // Provider basics — TEE pubkey, send tx, deploy, seismic_call (signed & unsigned)
 // ========================================================================
 
-#[tokio::test]
-async fn test_get_tee_pubkey() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+async fn test_get_tee_pubkey(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -71,11 +187,10 @@ async fn test_get_tee_pubkey() {
     assert_eq!(tee_pubkey.as_ref(), seismic_crypto::pq::TxIoKeypair::well_known().public_key());
 }
 
-#[tokio::test]
-async fn test_send_transaction_with_empty_input() {
+async fn test_send_transaction_with_empty_input(signing: SigningMethod) {
     let plaintext = Bytes::new();
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -93,7 +208,7 @@ async fn test_send_transaction_with_empty_input() {
 /// Check that SeismicUnsignedProvider correctly inherits alloy_provider ext traits
 #[tokio::test]
 async fn test_anvil_set_code() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -107,8 +222,8 @@ async fn test_anvil_set_code() {
 #[tokio::test]
 async fn test_seismic_unsigned_call() {
     let plaintext = ContractTestContext::get_deploy_input_plaintext();
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let from = get_wallet(&anvil).default_signer().address();
+    let anvil = test_anvil().spawn();
+    let from = anvil.addresses()[1];
     let unsigned_provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -123,11 +238,10 @@ async fn test_seismic_unsigned_call() {
     assert_eq!(res, ContractTestContext::get_code());
 }
 
-#[tokio::test]
-async fn test_seismic_signed_call() {
+async fn test_seismic_signed_call(signing: SigningMethod) {
     let plaintext = ContractTestContext::get_deploy_input_plaintext();
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -163,11 +277,10 @@ async fn test_seismic_signed_call() {
     assert_eq!(res, expected);
 }
 
-#[tokio::test]
-async fn test_send_transaction() {
+async fn test_send_transaction(signing: SigningMethod) {
     let plaintext = ContractTestContext::get_deploy_input_plaintext();
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -191,11 +304,10 @@ async fn test_send_transaction() {
 // Seismic transactions — send encrypted seismic tx, verify receipt type
 // ========================================================================
 
-#[tokio::test]
-async fn test_send_seismic_transaction() {
+async fn test_send_seismic_transaction(signing: SigningMethod) {
     let plaintext = ContractTestContext::get_deploy_input_plaintext();
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -237,11 +349,10 @@ async fn test_send_seismic_transaction() {
 // Events — WebSocket subscription for contract events
 // ========================================================================
 
-#[tokio::test]
-async fn test_subscribe_to_events() {
+async fn test_subscribe_to_events(signing: SigningMethod) {
     let plaintext = ContractTestContext::get_deploy_input_plaintext();
-    let anvil = Anvil::at(SANVIL_PATH).block_time(2).spawn();
-    let wallet = get_wallet(&anvil);
+    let anvil = test_anvil().block_time(2).spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -357,12 +468,10 @@ sol! {
 /// The elements filler skips empty calldata, so the request's encryption pubkey is whatever
 /// the caller set. The estimate twin encrypts under the provider's secret key, so its pubkey
 /// must be the provider's or the node derives a different key and authentication fails.
-#[tokio::test]
-async fn test_estimate_twin_encrypts_under_the_provider_pubkey() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let signer: PrivateKeySigner = anvil.keys()[0].clone().into();
-    let sender = signer.address();
-    let wallet = SeismicWallet::<SeismicFoundry>::from(signer);
+async fn test_estimate_twin_encrypts_under_the_provider_pubkey(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(0);
+    let sender = wallet.default_signer().address();
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet.clone())
@@ -402,34 +511,42 @@ async fn test_estimate_twin_encrypts_under_the_provider_pubkey() {
         SendableTx::Builder(builder) => builder.gas_limit(),
         SendableTx::Envelope(_) => None,
     };
-    assert_eq!(gas, Some(21001), "expected the STOP recipient's gas");
+    assert_eq!(gas, Some(21001 + signing.signature_gas()), "expected the STOP recipient's gas");
 }
 
 async fn deploy_test_contract(
     anvil: &AnvilInstance,
+    signing: SigningMethod,
 ) -> (SeismicSignedProvider<SeismicFoundry>, alloy_primitives::Address) {
-    let wallet = get_wallet(anvil);
+    deploy_contract_at(anvil.endpoint_url(), signing.wallet(1)).await
+}
+
+async fn deploy_contract_at(
+    endpoint: reqwest::Url,
+    wallet: SeismicWallet<SeismicFoundry>,
+) -> (SeismicSignedProvider<SeismicFoundry>, Address) {
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
-        .connect_http(anvil.endpoint_url())
+        .connect_http(endpoint)
         .await
         .unwrap();
 
     let plaintext = ContractTestContext::get_deploy_input_plaintext();
-    let tx: SeismicTransactionRequest =
+    let mut tx: SeismicTransactionRequest =
         seismic_foundry_tx_builder().with_input(plaintext).with_kind(TxKind::Create).into();
-
+    tx.inner.access_list = Some(Default::default());
+    tx.inner.gas_price = Some(2_000_000_000);
+    tx.inner.gas = Some(2_000_000);
     let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
     let contract_address = receipt.contract_address.unwrap();
 
     (provider, contract_address)
 }
 
-#[tokio::test]
-async fn test_call_ext_shielded_read() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_shielded_read(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
 
     let contract = SeismicCounter::new(addr, &provider);
 
@@ -439,10 +556,9 @@ async fn test_call_ext_shielded_read() {
     assert!(!is_odd.unwrap());
 }
 
-#[tokio::test]
-async fn test_call_ext_shielded_write_then_read() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_shielded_write_then_read(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
 
     let contract = SeismicCounter::new(addr, &provider);
 
@@ -463,10 +579,9 @@ async fn test_call_ext_shielded_write_then_read() {
     assert!(is_odd, "5 should be odd");
 }
 
-#[tokio::test]
-async fn test_call_ext_shielded_increment() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_shielded_increment(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
 
     let contract = SeismicCounter::new(addr, &provider);
 
@@ -479,10 +594,9 @@ async fn test_call_ext_shielded_increment() {
     assert!(is_odd, "1 should be odd");
 }
 
-#[tokio::test]
-async fn test_call_ext_shielded_read_write_read() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_shielded_read_write_read(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
 
     let contract = SeismicCounter::new(addr, &provider);
 
@@ -507,10 +621,9 @@ async fn test_call_ext_shielded_read_write_read() {
     assert!(is_odd, "7 should be odd");
 }
 
-#[tokio::test]
-async fn test_call_ext_transparent_call() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_transparent_call(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
 
     let contract = SeismicCounter::new(addr, &provider);
 
@@ -520,10 +633,9 @@ async fn test_call_ext_transparent_call() {
     assert!(!is_odd.unwrap());
 }
 
-#[tokio::test]
-async fn test_call_ext_transparent_send_then_shielded_read() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_transparent_send_then_shielded_read(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
 
     let contract = SeismicCounter::new(addr, &provider);
 
@@ -543,10 +655,9 @@ async fn test_call_ext_transparent_send_then_shielded_read() {
     assert!(is_odd, "3 should be odd");
 }
 
-#[tokio::test]
-async fn test_call_ext_security_params_expires_at() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_security_params_expires_at(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
     let contract = SeismicCounter::new(addr, &provider);
 
     let current_block = provider.get_block_number().await.unwrap();
@@ -557,10 +668,9 @@ async fn test_call_ext_security_params_expires_at() {
     assert!(!is_odd.unwrap());
 }
 
-#[tokio::test]
-async fn test_call_ext_security_params_encryption_nonce() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_security_params_encryption_nonce(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
     let contract = SeismicCounter::new(addr, &provider);
 
     // Shielded read with custom encryption nonce — verifies the nonce override
@@ -575,10 +685,9 @@ async fn test_call_ext_security_params_encryption_nonce() {
     assert!(!is_odd.unwrap());
 }
 
-#[tokio::test]
-async fn test_call_ext_security_params_send() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_security_params_send(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
     let contract = SeismicCounter::new(addr, &provider);
 
     let current_block = provider.get_block_number().await.unwrap();
@@ -605,12 +714,25 @@ async fn test_call_ext_security_params_send() {
 // EIP-712 tests — contract.method().seismic().eip712().call()/send()
 // ========================================================================
 
-// TODO: Fix circular anvil dependency in integration tests to avoid test failures.
-#[ignore]
-#[tokio::test]
-async fn test_call_ext_eip712_read() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+/// The same typed-data integration bodies run on sanvil in CI or a dedicated pqc-opt devnet.
+async fn eip712_fixture(
+    signing: SigningMethod,
+    index: usize,
+) -> (Option<AnvilInstance>, SeismicSignedProvider<SeismicFoundry>, Address) {
+    let (node, url) = match std::env::var("SEISMIC_TEST_RPC_URL") {
+        Ok(endpoint) => (None, endpoint.parse().unwrap()),
+        Err(_) => {
+            let node = test_anvil().spawn();
+            let url = node.endpoint_url();
+            (Some(node), url)
+        }
+    };
+    let (provider, contract) = deploy_contract_at(url, signing.wallet(index)).await;
+    (node, provider, contract)
+}
+
+async fn test_call_ext_eip712_read(signing: SigningMethod) {
+    let (_node, provider, addr) = eip712_fixture(signing, 5).await;
     let contract = SeismicCounter::new(addr, &provider);
 
     // EIP-712 signed read: number is 0, isOdd returns false
@@ -619,11 +741,8 @@ async fn test_call_ext_eip712_read() {
     assert!(!is_odd.unwrap());
 }
 
-#[ignore]
-#[tokio::test]
-async fn test_call_ext_eip712_send() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_eip712_send(signing: SigningMethod) {
+    let (_node, provider, addr) = eip712_fixture(signing, 7).await;
     let contract = SeismicCounter::new(addr, &provider);
 
     // EIP-712 signed write: setNumber(11)
@@ -644,11 +763,8 @@ async fn test_call_ext_eip712_send() {
     assert!(is_odd, "11 should be odd");
 }
 
-#[ignore]
-#[tokio::test]
-async fn test_call_ext_eip712_write_then_eip712_read() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_eip712_write_then_eip712_read(signing: SigningMethod) {
+    let (_node, provider, addr) = eip712_fixture(signing, 8).await;
     let contract = SeismicCounter::new(addr, &provider);
 
     // EIP-712 write
@@ -673,10 +789,9 @@ async fn test_call_ext_eip712_write_then_eip712_read() {
 // seismic_call_with / seismic_send_with tests (provider-level _with variants)
 // ========================================================================
 
-#[tokio::test]
-async fn test_seismic_call_with_expires_at() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_seismic_call_with_expires_at(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
 
     let current_block = provider.get_block_number().await.unwrap();
 
@@ -692,10 +807,9 @@ async fn test_seismic_call_with_expires_at() {
     assert!(!is_odd.unwrap());
 }
 
-#[tokio::test]
-async fn test_seismic_send_with_expires_at() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_seismic_send_with_expires_at(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
 
     let current_block = provider.get_block_number().await.unwrap();
 
@@ -725,10 +839,9 @@ async fn test_seismic_send_with_expires_at() {
 // with_params on the builder path
 // ========================================================================
 
-#[tokio::test]
-async fn test_call_ext_with_params_call() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_with_params_call(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
     let contract = SeismicCounter::new(addr, &provider);
 
     let current_block = provider.get_block_number().await.unwrap();
@@ -744,10 +857,9 @@ async fn test_call_ext_with_params_call() {
     assert!(!is_odd.unwrap());
 }
 
-#[tokio::test]
-async fn test_call_ext_with_params_send() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let (provider, addr) = deploy_test_contract(&anvil).await;
+async fn test_call_ext_with_params_send(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let (provider, addr) = deploy_test_contract(&anvil, signing).await;
     let contract = SeismicCounter::new(addr, &provider);
 
     let current_block = provider.get_block_number().await.unwrap();
@@ -770,11 +882,6 @@ async fn test_call_ext_with_params_send() {
     assert!(is_odd, "17 should be odd");
 }
 
-fn get_wallet(anvil: &AnvilInstance) -> SeismicWallet<SeismicFoundry> {
-    let bob: PrivateKeySigner = anvil.keys()[1].clone().into();
-    SeismicWallet::from(bob)
-}
-
 // ========================================================================
 // Precompile E2E (via contract) — EncryptedLogs exercising RNG + AES-GCM
 // ========================================================================
@@ -785,10 +892,9 @@ fn get_wallet(anvil: &AnvilInstance) -> SeismicWallet<SeismicFoundry> {
 /// 3. Encrypt "hello world" (uses RNG + AES-encrypt precompiles)
 /// 4. Decrypt on-chain via seismic_call (uses AES-decrypt precompile)
 /// 5. Cross-check with local AES decryption
-#[tokio::test]
-async fn test_precompile_aes_encrypt_decrypt() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+async fn test_precompile_aes_encrypt_decrypt(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -854,10 +960,9 @@ async fn test_precompile_aes_encrypt_decrypt() {
 
 /// Regression test: RNG precompile should produce different output per transaction.
 /// Before a fix, tx_hash defaulted to B256::ZERO causing identical RNG seeds.
-#[tokio::test]
-async fn test_precompile_rng_different_per_tx() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+async fn test_precompile_rng_different_per_tx(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -926,10 +1031,9 @@ async fn test_precompile_rng_different_per_tx() {
 
 /// Seismic transaction input should be encrypted when retrieved via getTransaction.
 /// The plaintext calldata should NOT appear in the stored transaction.
-#[tokio::test]
-async fn test_seismic_tx_input_is_encrypted() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+async fn test_seismic_tx_input_is_encrypted(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -962,10 +1066,9 @@ async fn test_seismic_tx_input_is_encrypted() {
 }
 
 /// Legacy (non-seismic) transaction input should be visible as plaintext.
-#[tokio::test]
-async fn test_legacy_tx_input_is_plaintext() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+async fn test_legacy_tx_input_is_plaintext(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -1001,10 +1104,9 @@ async fn test_legacy_tx_input_is_plaintext() {
 // ========================================================================
 
 /// Gas estimation should work for calls to contracts with shielded storage.
-#[tokio::test]
-async fn test_gas_estimation() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+async fn test_gas_estimation(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)
@@ -1038,7 +1140,7 @@ async fn test_gas_estimation() {
 /// ECDH precompile: derives shared secret from secret key + public key.
 #[tokio::test]
 async fn test_precompile_ecdh() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -1072,7 +1174,7 @@ async fn test_precompile_ecdh() {
 /// HKDF precompile: derives key from input key material.
 #[tokio::test]
 async fn test_precompile_hkdf_string() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -1088,7 +1190,7 @@ async fn test_precompile_hkdf_string() {
 /// HKDF precompile with hex input.
 #[tokio::test]
 async fn test_precompile_hkdf_hex() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -1102,7 +1204,7 @@ async fn test_precompile_hkdf_hex() {
 /// secp256k1 precompile: signs a message hash with a secret key.
 #[tokio::test]
 async fn test_precompile_secp256k1_sign() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -1147,7 +1249,7 @@ async fn test_precompile_secp256k1_sign() {
 /// RNG precompile: direct call returns random bytes.
 #[tokio::test]
 async fn test_precompile_rng_direct() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -1159,7 +1261,7 @@ async fn test_precompile_rng_direct() {
 /// RNG precompile with personalization data.
 #[tokio::test]
 async fn test_precompile_rng_with_personalization() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -1171,7 +1273,7 @@ async fn test_precompile_rng_with_personalization() {
 /// AES-GCM encrypt then decrypt roundtrip via precompiles.
 #[tokio::test]
 async fn test_precompile_aes_gcm_roundtrip() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let anvil = test_anvil().spawn();
     let provider =
         crate::SeismicProviderBuilder::new().foundry().connect_http(anvil.endpoint_url());
 
@@ -1199,10 +1301,9 @@ async fn test_precompile_aes_gcm_roundtrip() {
 
 /// Deploy a contract with both public and private storage, then verify
 /// that SLOAD on a private slot is rejected while CLOAD works.
-#[tokio::test]
-async fn test_private_storage_enforcement() {
-    let anvil = Anvil::at(SANVIL_PATH).spawn();
-    let wallet = get_wallet(&anvil);
+async fn test_private_storage_enforcement(signing: SigningMethod) {
+    let anvil = test_anvil().spawn();
+    let wallet = signing.wallet(1);
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet)

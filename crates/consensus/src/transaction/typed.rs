@@ -1,7 +1,8 @@
 //! Typed transaction types and utilities
 use crate::{
-    InputDecryptionElements, InputDecryptionElementsError, SeismicTxEnvelope, SeismicTxType,
-    TxSeismic, TxSeismicElements, TxSeismicMetadata,
+    transaction::pq_signed::seismic_tx_hash, InputDecryptionElements, InputDecryptionElementsError,
+    SeismicSignature, SeismicTxEnvelope, SeismicTxType, TxSeismic, TxSeismicElements,
+    TxSeismicMetadata,
 };
 use alloy_consensus::{
     transaction::{RlpEcdsaDecodableTx, RlpEcdsaEncodableTx},
@@ -643,6 +644,19 @@ impl RlpEcdsaEncodableTx for SeismicTypedTransaction {
         }
     }
 }
+impl alloy_consensus::transaction::TxHashable<SeismicSignature> for SeismicTypedTransaction {
+    fn tx_hash_with_type(&self, signature: &SeismicSignature, _ty: u8) -> TxHash {
+        match self {
+            Self::Legacy(tx) => seismic_tx_hash(tx, signature, tx.ty()),
+            Self::Eip2930(tx) => seismic_tx_hash(tx, signature, tx.ty()),
+            Self::Eip1559(tx) => seismic_tx_hash(tx, signature, tx.ty()),
+            Self::Eip4844(tx) => seismic_tx_hash(tx, signature, tx.ty()),
+            Self::Eip7702(tx) => seismic_tx_hash(tx, signature, tx.ty()),
+            Self::Seismic(tx) => seismic_tx_hash(tx, signature, tx.ty()),
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 mod serde_from {
     //! NB: Why do we need this?
