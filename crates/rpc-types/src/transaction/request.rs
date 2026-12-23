@@ -172,6 +172,13 @@ impl SeismicTransactionRequest {
         if self.gas_payment.validate().is_err() {
             missing.push("valid gas_payment");
         }
+        if self
+            .seismic_elements
+            .as_ref()
+            .is_some_and(|e| e.encapsulated_key.len() != TxSeismicElements::ENCAPSULATED_KEY_LEN)
+        {
+            missing.push("valid encapsulated_key");
+        }
 
         if missing.is_empty() {
             Ok(())
@@ -189,6 +196,12 @@ impl SeismicTransactionRequest {
         // JSON represents CREATE as a null/omitted destination, like standard requests.
         let checked_to = self.inner.to.unwrap_or(TxKind::Create);
 
+        let seismic_elements =
+            self.seismic_elements.ok_or("Missing 'seismic_elements' for seismic transaction.")?;
+        if seismic_elements.encapsulated_key.len() != TxSeismicElements::ENCAPSULATED_KEY_LEN {
+            return Err("Invalid 'encapsulated_key' width for seismic transaction.");
+        }
+
         Ok(TxSeismic {
             chain_id: self
                 .inner
@@ -204,9 +217,7 @@ impl SeismicTransactionRequest {
             to: checked_to,
             value: self.inner.value.unwrap_or_default(),
             input: self.inner.input.into_input().unwrap_or_default(),
-            seismic_elements: self
-                .seismic_elements
-                .ok_or("Missing 'seismic_elements' for seismic transaction.")?,
+            seismic_elements,
             authorization_list: self.inner.authorization_list.unwrap_or_default(),
         })
     }
@@ -251,7 +262,7 @@ impl SeismicTransactionRequest {
 
     fn decrypt_to_tx_request(
         &self,
-        secret_key: &seismic_crypto::secp256k1::SecretKey,
+        secret_key: &seismic_crypto::pq::TxDecapsulationKey,
     ) -> Result<TransactionRequest, InputDecryptionElementsError> {
         if self.seismic_elements.is_some() {
             let sender = match self.from {
@@ -278,7 +289,7 @@ impl SeismicTransactionRequest {
     /// Decrypts the seismic elements and returns a [`TransactionRequest`].
     pub fn to_transaction_request(
         &self,
-        secret_key: &seismic_crypto::secp256k1::SecretKey,
+        secret_key: &seismic_crypto::pq::TxDecapsulationKey,
     ) -> Result<TransactionRequest, InputDecryptionElementsError> {
         match self.transaction_type {
             Some(SEISMIC_TX_TYPE_ID) => {
@@ -601,7 +612,7 @@ impl Decodable712 for SeismicTransactionRequest {
 
 impl InputDecryptionElements for SeismicTransactionRequest {
     fn get_decryption_elements(&self) -> Result<TxSeismicElements, InputDecryptionElementsError> {
-        self.seismic_elements.ok_or(InputDecryptionElementsError::NoElements)
+        self.seismic_elements.clone().ok_or(InputDecryptionElementsError::NoElements)
     }
 
     fn get_input(&self) -> Result<Bytes, InputDecryptionElementsError> {
@@ -633,6 +644,7 @@ impl InputDecryptionElements for SeismicTransactionRequest {
             },
             seismic_elements: self
                 .seismic_elements
+                .clone()
                 .ok_or(InputDecryptionElementsError::NoElements)?,
         })
     }
@@ -823,8 +835,8 @@ mod tests {
             .seismic();
         req.inner.chain_id = Some(1);
 
-        let sk = seismic_crypto::well_known_tx_io_keypair().secret_key();
-        let result = req.to_transaction_request(&sk);
+        let keypair = seismic_crypto::pq::TxIoKeypair::well_known();
+        let result = req.to_transaction_request(keypair.secret_key());
         assert!(result.is_err(), "to_transaction_request should return Err when input is missing");
     }
 }
