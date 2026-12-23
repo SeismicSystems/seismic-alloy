@@ -3,13 +3,21 @@
 //! Normally fillers go in alloy-provider, but we need to put them here because
 //! we need it to impl RecommendedFillers for the [`Seismic`] network.
 
+#[path = "signed_estimate.rs"]
+mod signed_estimate;
+
+pub use signed_estimate::gas_limit_from_twin_estimate;
+#[doc(hidden)]
+pub use signed_estimate::SignedEstimate;
+
 use crate::{seismic_network::SeismicNetwork, wallet::SeismicWallet};
 use alloy_consensus::BlockHeader;
-use alloy_network::{eip2718::Encodable2718, BlockResponse, Network, TransactionBuilder};
+use alloy_network::{BlockResponse, Network, TransactionBuilder};
 use alloy_network_primitives::HeaderResponse;
-use alloy_primitives::{Bytes, U256};
+use alloy_primitives::Bytes;
 use alloy_provider::{
     fillers::{FillerControlFlow, GasFillable, TxFiller},
+    utils::Eip1559Estimation,
     Provider, SendableTx,
 };
 use alloy_rpc_client::RpcClient;
@@ -21,6 +29,7 @@ use seismic_crypto::{
     pq::{Kem, SharedSecret, TxKem},
     AesKeyDomain,
 };
+use signed_estimate::{estimate_with_signed_twin, needs_access_list};
 use zeroize::Zeroizing;
 
 pub use alloy_provider::fillers::GasFiller;
@@ -77,6 +86,35 @@ impl CalldataEncryption {
     pub const fn is_available(&self) -> bool {
         self.0.is_ok()
     }
+
+    // A caller can copy the public encapsulated key from an earlier transaction. Only a
+    // valid AEAD tag binds this input to this request and to the provider's secret.
+    fn filled_plaintext(&self, tx: &SeismicTransactionRequest) -> TransportResult<Option<Bytes>> {
+        let (Some(elements), Ok((key, secret))) = (&tx.seismic_elements, &self.0) else {
+            return Ok(None);
+        };
+        if elements.encapsulated_key != *key {
+            return Ok(None);
+        }
+        let invalid = || {
+            TransportErrorKind::custom_str(
+                "input does not authenticate under the supplied encapsulated key",
+            )
+        };
+        let metadata = tx.metadata(tx.inner.from.ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let ciphertext = tx.inner.input.input().ok_or_else(invalid)?;
+        let plaintext = Zeroizing::new(
+            secret
+                .decrypt_aead(
+                    AesKeyDomain::TxRequest,
+                    ciphertext,
+                    elements.get_enclave_nonce(),
+                    &metadata.encode_as_aad(),
+                )
+                .map_err(|_| invalid())?,
+        );
+        Ok(Some(alloy_rlp::Bytes::from_owner(plaintext).into()))
+    }
 }
 
 /// Gas filler for the Seismic provider. The node sanitizes `from` on all
@@ -85,6 +123,11 @@ impl CalldataEncryption {
 /// filler signs the tx before sending to `eth_estimateGas` so the node can
 /// authenticate the sender. Without a wallet (RecommendedFillers default),
 /// falls back to the standard unsigned GasFiller.
+///
+/// What is signed for the estimate is a signed-read twin of the write, encrypted to the node.
+/// A node that predates ML-KEM-768 calldata encryption (see [`CalldataEncryption`]) cannot open
+/// one: a transparent write is then signed and estimated as itself, and a shielded write has no
+/// estimate.
 #[derive(Clone, Debug)]
 pub struct SeismicGasFiller<N: SeismicNetwork>
 where
@@ -121,6 +164,11 @@ where
         }
     }
 
+    /// Sign estimates on the same transport as the provider, including WebSocket or IPC.
+    pub fn from_wallet(wallet: SeismicWallet<N>) -> Self {
+        Self { wallet: Some(wallet), ..Self::default() }
+    }
+
     /// Supply the encapsulated key and its secret, used to encrypt the signed-read twin sent to
     /// `eth_estimateGas`.
     pub fn with_encryption(mut self, encryption: CalldataEncryption) -> Self {
@@ -136,15 +184,14 @@ where
         + InputDecryptionElements,
     <N as Network>::UnsignedTx: Send + Sync,
 {
-    // (Option<GasFillable>, Option<(u128, u64, RpcClient)>)
-    // First: gas values already determined (no estimation needed)
-    // Second: (gas_price, block_gas_limit, rpc_client) for signed estimation in fill()
-    type Fillable = (Option<GasFillable>, Option<(u128, u64, RpcClient, Option<Bytes>)>);
+    type Fillable = (GasFillable, Option<SignedEstimate>);
 
     fn status(&self, tx: &<N as Network>::TransactionRequest) -> FillerControlFlow {
+        if needs_access_list::<N>(self.wallet.as_ref(), tx) {
+            return FillerControlFlow::Ready;
+        }
         if self.wallet.is_some() {
-            // With wallet: treat all txs as legacy for status purposes.
-            // Gas estimation is deferred to fill() where we can sign.
+            // With wallet: gas estimation is deferred to fill() where we can sign.
             if tx.gas_price().is_some() && tx.gas_limit().is_some() {
                 return FillerControlFlow::Finished;
             }
@@ -170,135 +217,106 @@ where
     where
         P: Provider<N>,
     {
-        if self.wallet.is_some() {
-            // Seismic transactions cannot be CREATE transactions
-            let seismic_tx: &SeismicTransactionRequest = tx.as_ref();
-            if seismic_tx.is_seismic() && tx.to().is_none() {
-                return Err(TransportErrorKind::custom_str(
-                    "Seismic transactions cannot be CREATE transactions (no `to` address). Deploy contracts with regular transactions."
-                ).into());
-            }
-
-            // Fetch gas_price if not set
+        if self.wallet.is_none() {
+            return Ok((GasFiller::prepare(&self.inner, provider, tx).await?, None));
+        }
+        let request: &SeismicTransactionRequest = tx.as_ref();
+        if request.is_seismic() && tx.to().is_none() {
+            return Err(TransportErrorKind::custom_str(
+                "Deploy contracts with a transparent transaction",
+            )
+            .into());
+        }
+        let (gas_limit, pending) = if let Some(limit) = tx.gas_limit() {
+            (limit, None)
+        } else {
+            let client = match &self.rpc_url {
+                Some(url) => RpcClient::builder().connect(url.as_str()).await?.into_inner(),
+                None => provider.weak_client().upgrade().ok_or_else(|| {
+                    TransportErrorKind::custom_str("RPC client dropped while estimating gas")
+                })?,
+            };
+            let latest = provider
+                .get_block_by_number(BlockNumberOrTag::Latest)
+                .await?
+                .ok_or_else(|| TransportErrorKind::custom_str("Failed to fetch latest block"))?;
+            let header = latest.header();
+            let filled_plaintext = match &self.encryption {
+                Some(keys) => keys.filled_plaintext(request)?,
+                None => None,
+            };
+            (
+                header.gas_limit(),
+                Some(SignedEstimate {
+                    client,
+                    plaintext: filled_plaintext
+                        .or_else(|| N::get_request_input(tx).cloned())
+                        .unwrap_or_default(),
+                    block_hash: header.hash(),
+                    block_number: header.number(),
+                    base_fee: header.base_fee_per_gas().unwrap_or_default(),
+                }),
+            )
+        };
+        let fees = if !request.is_seismic() &&
+            (matches!(
+                request.preferred_type(),
+                seismic_alloy_consensus::SeismicTxType::Eip4844 |
+                    seismic_alloy_consensus::SeismicTxType::Eip7702
+            ) || matches!(request.inner.transaction_type, Some(2..=4)) ||
+                tx.max_fee_per_gas().is_some() ||
+                tx.max_priority_fee_per_gas().is_some())
+        {
+            let estimate = match (tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()) {
+                (Some(max_fee_per_gas), Some(max_priority_fee_per_gas)) => {
+                    Eip1559Estimation { max_fee_per_gas, max_priority_fee_per_gas }
+                }
+                (max, tip) => {
+                    let network = provider.estimate_eip1559_fees().await?;
+                    let max_fee_per_gas =
+                        max.unwrap_or(network.max_fee_per_gas.max(tip.unwrap_or_default()));
+                    Eip1559Estimation {
+                        max_fee_per_gas,
+                        max_priority_fee_per_gas: tip
+                            .unwrap_or(network.max_priority_fee_per_gas.min(max_fee_per_gas)),
+                    }
+                }
+            };
+            GasFillable::Eip1559 { gas_limit, estimate }
+        } else {
             let gas_price = match tx.gas_price() {
                 Some(price) => price,
                 None => provider.get_gas_price().await?,
             };
-
-            if let Some(limit) = tx.gas_limit() {
-                Ok((Some(GasFillable::Legacy { gas_limit: limit, gas_price }), None))
-            } else {
-                // Defer estimation to fill() where we sign the tx before sending.
-                let rpc_url = self.rpc_url.as_ref().ok_or_else(|| {
-                    TransportErrorKind::custom_str("RPC URL required for seismic gas estimation")
-                })?;
-                let client = RpcClient::new_http(rpc_url.clone());
-                let latest_block =
-                    provider.get_block_by_number(BlockNumberOrTag::Latest).await?.ok_or_else(
-                        || TransportErrorKind::custom_str("Failed to fetch latest block"),
-                    )?;
-                let block_gas_limit = latest_block.header().gas_limit();
-                // `prepare` runs before the elements filler encrypts, so this is plaintext.
-                let plaintext = N::get_request_input(tx).cloned();
-                Ok((None, Some((gas_price, block_gas_limit, client, plaintext))))
-            }
-        } else {
-            // No wallet — fall back to standard unsigned GasFiller
-            Ok((Some(GasFiller::prepare(&self.inner, provider, tx).await?), None))
-        }
+            GasFillable::Legacy { gas_limit, gas_price }
+        };
+        Ok((fees, pending))
     }
 
     async fn fill(
         &self,
         fillable: Self::Fillable,
-        tx: SendableTx<N>,
+        mut tx: SendableTx<N>,
     ) -> TransportResult<SendableTx<N>> {
-        let (immediate_fill, deferred_estimate) = fillable;
+        let (mut fees, pending) = fillable;
 
-        if let Some(gas_fillable) = immediate_fill {
-            GasFiller::fill(&self.inner, gas_fillable, tx).await
-        } else if let Some((gas_price, block_gas_limit, client, plaintext)) = deferred_estimate {
-            let wallet = self.wallet.as_ref().ok_or_else(|| {
-                TransportErrorKind::custom_str("Wallet required for seismic gas estimation")
-            })?;
-
-            let mut tx_for_estimate = match &tx {
-                SendableTx::Builder(builder) => builder.clone(),
-                SendableTx::Envelope(_) => {
-                    return Err(TransportErrorKind::custom_str(
-                        "Cannot estimate gas on already-signed transaction",
-                    )
-                    .into());
-                }
-            };
-
-            // Set temporary gas fields so the tx is complete enough to sign
-            tx_for_estimate.set_gas_limit(block_gas_limit);
-            tx_for_estimate.set_gas_price(gas_price);
-
-            // Nodes require a signed simulation to declare `signed_read = true`, and that flag
-            // is bound into the AEAD's AAD, so the twin needs its own elements and its own
-            // ciphertext. A fresh encryption nonce keeps it off the write's (key, nonce) pair.
-            let seismic_estimate: &SeismicTransactionRequest = tx_for_estimate.as_ref();
-            if seismic_estimate.is_seismic() {
-                let (encapsulated_key, shared_secret) = self
-                    .encryption
-                    .as_ref()
-                    .ok_or_else(|| {
-                        TransportErrorKind::custom_str(
-                            "Encryption keys required to build the signed-read gas estimate",
-                        )
-                    })?
-                    .keys()?;
-                let plaintext = plaintext.ok_or_else(|| {
-                    TransportErrorKind::custom_str("Missing calldata for seismic gas estimation")
-                })?;
-
-                let elements = seismic_estimate
-                    .seismic_elements
-                    .clone()
-                    .unwrap_or_default()
-                    .with_encapsulated_key(encapsulated_key.clone())
-                    .with_signed_read(true)
-                    .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce());
-
-                let estimate_builder: &mut SeismicTransactionRequest = tx_for_estimate.as_mut();
-                estimate_builder.set_seismic_elements(elements);
-
-                let sender = tx_for_estimate.from().ok_or_else(|| {
-                    TransportErrorKind::custom_str("Sender required for seismic gas estimation")
-                })?;
-                let metadata = tx_for_estimate.metadata(sender).map_err(|e| {
-                    TransportErrorKind::custom_str(&format!("Error creating metadata: {:?}", e))
-                })?;
-                let encrypted =
-                    metadata.client_encrypt(&plaintext, shared_secret).map_err(|e| {
-                        TransportErrorKind::custom_str(&format!("Error encrypting input: {:?}", e))
-                    })?;
-                N::set_request_input(&mut tx_for_estimate, encrypted).map_err(|_| {
-                    TransportErrorKind::custom_str("Error setting encrypted estimate input")
-                })?;
+        if let Some(builder) = tx.as_mut_builder() {
+            if needs_access_list::<N>(self.wallet.as_ref(), builder) {
+                builder.as_mut().inner.access_list = Some(Default::default());
             }
-
-            // Sign and send as bytes so the node can authenticate the sender
-            let envelope = tx_for_estimate
-                .build(wallet)
-                .await
-                .map_err(|e| TransportErrorKind::custom_str(&format!("{e:?}")))?;
-            let encoded_tx = Bytes::from(envelope.encoded_2718());
-            let gas: U256 = client.request("eth_estimateGas", (encoded_tx,)).await?;
-            let gas_limit: u64 = gas
-                .try_into()
-                .map_err(|_| TransportErrorKind::custom_str("Gas estimate exceeds u64::MAX"))?;
-
-            let gas_fillable = GasFillable::Legacy { gas_limit, gas_price };
-            GasFiller::fill(&self.inner, gas_fillable, tx).await
-        } else {
-            Err(TransportErrorKind::custom_str(
-                "Invalid fillable state: neither immediate nor deferred gas estimation available",
-            )
-            .into())
         }
+
+        if let Some(pending) = pending {
+            estimate_with_signed_twin(
+                pending,
+                &mut fees,
+                self.wallet.as_ref(),
+                self.encryption.as_ref(),
+                &tx,
+            )
+            .await?;
+        }
+        GasFiller::fill(&self.inner, fees, tx).await
     }
 }
 
@@ -306,7 +324,7 @@ where
 pub const BLOCKS_WINDOW: u64 = 100;
 
 /// Generates seismic elements and encrypts transaction input.
-/// Generates one provider keypair for the client that is reused for all transactions.
+/// Encapsulates one secret to the TEE public key that is reused for all transactions.
 /// This combines element generation and encryption into a single filler
 /// to avoid the complexity of sharing provider state between separate fillers.
 #[derive(Clone, Debug)]
@@ -350,35 +368,6 @@ impl SeismicElementsFiller {
     pub const fn encryption(&self) -> &CalldataEncryption {
         &self.encryption
     }
-
-    // A caller can copy the public encapsulated key from an earlier transaction. Only a
-    // valid AEAD tag binds this input to this request and to the provider's secret.
-    fn is_encrypted(&self, tx: &SeismicTransactionRequest) -> TransportResult<bool> {
-        let (Some(elements), Ok((key, secret))) = (&tx.seismic_elements, &self.encryption.0) else {
-            return Ok(false);
-        };
-        if elements.encapsulated_key != *key {
-            return Ok(false);
-        }
-        let invalid = || {
-            TransportErrorKind::custom_str(
-                "input does not authenticate under the supplied encapsulated key",
-            )
-        };
-        let metadata = tx.metadata(tx.inner.from.ok_or_else(invalid)?).map_err(|_| invalid())?;
-        let ciphertext = tx.inner.input.input().ok_or_else(invalid)?;
-        let _plaintext = Zeroizing::new(
-            secret
-                .decrypt_aead(
-                    AesKeyDomain::TxRequest,
-                    ciphertext,
-                    elements.get_enclave_nonce(),
-                    &metadata.encode_as_aad(),
-                )
-                .map_err(|_| invalid())?,
-        );
-        Ok(true)
-    }
 }
 
 impl<N: SeismicNetwork> TxFiller<N> for SeismicElementsFiller
@@ -408,17 +397,10 @@ where
                 return FillerControlFlow::Ready;
             }
 
-            let has_input = N::get_request_input(tx).map_or(false, |i| !i.is_empty());
-
-            if has_input {
-                if matches!(self.is_encrypted(seismic_tx), Ok(true)) {
-                    FillerControlFlow::Finished
-                } else {
-                    FillerControlFlow::Ready
-                }
-            } else {
-                // Empty input, nothing to encrypt
+            if matches!(self.encryption.filled_plaintext(seismic_tx), Ok(Some(_))) {
                 FillerControlFlow::Finished
+            } else {
+                FillerControlFlow::Ready
             }
         } else {
             FillerControlFlow::Finished
@@ -443,11 +425,11 @@ where
         seismic_tx.validate_seismic_consistency().map_err(|e| TransportErrorKind::custom_str(e))?;
 
         // If encryption already happened (our encapsulated key is set), we're done
-        if seismic_tx.is_seismic() && self.is_encrypted(seismic_tx)? {
+        if seismic_tx.is_seismic() && self.encryption.filled_plaintext(seismic_tx)?.is_some() {
             return Ok(None);
         }
 
-        // If this is not a seismic tx or has no input, skip
+        // Only Seismic transactions carry encryption metadata.
         if !seismic_tx.is_seismic() {
             return Ok(None);
         }
@@ -459,14 +441,8 @@ where
             ).into());
         }
 
-        // Get plaintext input - if empty, no encryption needed
-        let Some(plaintext) = N::get_request_input(tx) else {
-            return Ok(None);
-        };
-        if plaintext.is_empty() {
-            return Ok(None);
-        }
-        let plaintext = plaintext.clone();
+        // Empty-input reads still need a real response key and freshness metadata.
+        let plaintext = N::get_request_input(tx).cloned().unwrap_or_default();
 
         let (encapsulated_key, _) = self.encryption.keys()?;
 
@@ -556,3 +532,7 @@ where
         Ok(tx)
     }
 }
+
+#[cfg(test)]
+#[path = "fillers_tests.rs"]
+mod tests;

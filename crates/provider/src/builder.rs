@@ -256,7 +256,7 @@ where
         url: reqwest::Url,
         tee_pubkey: &[u8],
     ) -> SeismicSignedProvider<N> {
-        let (filler_chain, encryption) = self.signed_filler_chain(url.clone(), tee_pubkey);
+        let (filler_chain, encryption) = self.signed_filler_chain(tee_pubkey);
 
         ProviderBuilder::<_, _, N>::default()
             .network::<N>()
@@ -285,7 +285,7 @@ where
         url: reqwest::Url,
         tee_pubkey: &[u8],
     ) -> TransportResult<SeismicSignedProvider<N>> {
-        let (filler_chain, encryption) = self.signed_filler_chain(url.clone(), tee_pubkey);
+        let (filler_chain, encryption) = self.signed_filler_chain(tee_pubkey);
 
         ProviderBuilder::<_, _, N>::default()
             .network::<N>()
@@ -297,16 +297,12 @@ where
 
     /// Build the signed filler chain. Returns the chain and the calldata encryption
     /// (needed by ResponseDecryptLayer).
-    fn signed_filler_chain(
-        self,
-        url: reqwest::Url,
-        tee_pubkey: &[u8],
-    ) -> (SignedFillers<N>, CalldataEncryption) {
+    fn signed_filler_chain(self, tee_pubkey: &[u8]) -> (SignedFillers<N>, CalldataEncryption) {
         let seismic_filler = SeismicElementsFiller::with_tee_pubkey(tee_pubkey);
         let encryption = seismic_filler.encryption().clone();
 
         let gas_filler =
-            SeismicGasFiller::new(url, self.wallet.clone()).with_encryption(encryption.clone());
+            SeismicGasFiller::from_wallet(self.wallet.clone()).with_encryption(encryption.clone());
         let filler_chain = JoinFill::new(
             JoinFill::new(
                 JoinFill::new(
