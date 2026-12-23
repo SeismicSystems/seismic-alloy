@@ -322,9 +322,8 @@ impl NetworkWallet<SeismicFoundry> for EthereumWallet {
 mod gas_payment_tests {
     use super::*;
     use alloy_consensus::{transaction::Recovered, TxLegacy};
-    use alloy_primitives::Signature;
     use alloy_rpc_types_eth::Transaction;
-    use seismic_alloy_consensus::GasPayment;
+    use seismic_alloy_consensus::{GasPayment, SeismicTypedTransaction};
 
     use crate::SeismicReth;
 
@@ -414,9 +413,11 @@ mod gas_payment_tests {
                 ..Default::default()
             };
             // This is a conversion test, not a signer-recovery test.
-            let envelope = SeismicFoundryTxEnvelope::Seismic(
-                tx.clone().into_signed(Signature::new(U256::from(1), U256::from(2), false)),
-            );
+            let envelope =
+                SeismicFoundryTxEnvelope::from(SignableTransaction::<Signature>::into_signed(
+                    tx.clone(),
+                    Signature::new(U256::from(1), U256::from(2), false),
+                ));
             let response = SeismicFoundryRpcTransaction(WithOtherFields::new(Transaction {
                 inner: Recovered::new_unchecked(envelope, sender),
                 block_hash: None,

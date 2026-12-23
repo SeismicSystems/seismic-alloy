@@ -369,13 +369,12 @@ impl InputDecryptionElements for SeismicFoundryTxEnvelope {
 mod tests {
     use super::*;
     use alloy_consensus::SignableTransaction;
-    use alloy_primitives::aliases::U96;
-    use seismic_alloy_consensus::TxSeismicElements;
+    use alloy_primitives::{aliases::U96, Signature};
+    use seismic_alloy_consensus::{SeismicSignature, TxSeismic, TxSeismicElements};
+    use seismic_crypto::pq::{SignatureScheme, TxSignatureScheme};
 
     /// Build the EIP-2718 bytes of a signed seismic tx with the given `signed_read`/`to`.
-    /// The signature is arbitrary: the decoder gates on `signed_read` before any recovery,
-    /// so a dummy signature exercises the path we care about.
-    fn encoded_seismic_tx(signed_read: bool, to: TxKind) -> Vec<u8> {
+    fn encoded_seismic_tx(signed_read: bool, to: TxKind, use_pq: bool) -> Vec<u8> {
         let tx = TxSeismic {
             gas_payment: seismic_alloy_consensus::GasPayment::Auto,
             chain_id: 31337u64,
@@ -392,40 +391,52 @@ mod tests {
             },
             authorization_list: vec![],
         };
-        let signature = Signature::new(U256::from(1u64), U256::from(1u64), false);
-        let envelope = SeismicFoundryTxEnvelope::Seismic(tx.into_signed(signature));
+        let signature = if use_pq {
+            SeismicSignature::ml_dsa65_sign(
+                &TxSignatureScheme::signing_key_from_seed(&[1; 32]),
+                &B256::ZERO,
+            )
+        } else {
+            SeismicSignature::Ecdsa(Signature::new(U256::from(1u64), U256::from(1u64), false))
+        };
+        let envelope = SeismicFoundryTxEnvelope::Seismic(
+            SignableTransaction::<SeismicSignature>::into_signed(tx, signature).into(),
+        );
         let mut buf = Vec::new();
         envelope.encode_2718(&mut buf);
         buf
     }
 
-    /// The sanvil decoder must reject a signed-read seismic call tx, matching reth's
-    /// consensus-decoder gate, so a replayed signed `eth_call` can't enter a block/mempool.
     #[test]
     fn decode_2718_rejects_signed_read_write() {
-        let encoded = encoded_seismic_tx(true, TxKind::Call(Address::with_last_byte(1)));
-        assert!(
-            SeismicFoundryTxEnvelope::decode_2718(&mut &encoded[..]).is_err(),
-            "sanvil decoder must reject signed-read seismic call tx"
-        );
+        for use_pq in [false, true] {
+            let encoded =
+                encoded_seismic_tx(true, TxKind::Call(Address::with_last_byte(1)), use_pq);
+            assert!(
+                SeismicFoundryTxEnvelope::decode_2718(&mut &encoded[..]).is_err(),
+                "sanvil decoder must reject signed-read seismic call tx (use_pq={use_pq})"
+            );
+        }
     }
 
-    /// A signed-read create is rejected too: a create is also a state transition, so there's no
-    /// legitimate signed-read create on a block/mempool ingress path.
     #[test]
     fn decode_2718_rejects_signed_read_create() {
-        let encoded = encoded_seismic_tx(true, TxKind::Create);
-        assert!(
-            SeismicFoundryTxEnvelope::decode_2718(&mut &encoded[..]).is_err(),
-            "sanvil decoder must reject signed-read seismic create tx"
-        );
+        for use_pq in [false, true] {
+            let encoded = encoded_seismic_tx(true, TxKind::Create, use_pq);
+            assert!(
+                SeismicFoundryTxEnvelope::decode_2718(&mut &encoded[..]).is_err(),
+                "sanvil decoder must reject signed-read seismic create tx (use_pq={use_pq})"
+            );
+        }
     }
 
-    /// Ordinary (non-signed-read) seismic writes must still decode unaffected.
     #[test]
     fn decode_2718_accepts_non_signed_read_write() {
-        let encoded = encoded_seismic_tx(false, TxKind::Call(Address::with_last_byte(1)));
-        SeismicFoundryTxEnvelope::decode_2718(&mut &encoded[..])
-            .expect("non-signed-read seismic write must decode");
+        for use_pq in [false, true] {
+            let encoded =
+                encoded_seismic_tx(false, TxKind::Call(Address::with_last_byte(1)), use_pq);
+            SeismicFoundryTxEnvelope::decode_2718(&mut &encoded[..])
+                .expect("non-signed-read seismic write must decode");
+        }
     }
 }

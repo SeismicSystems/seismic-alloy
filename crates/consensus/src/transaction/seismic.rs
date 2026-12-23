@@ -1346,7 +1346,7 @@ mod tests {
 
         let typed_data_request: TypedDataRequest = signed.into();
         assert_eq!(typed_data_request.data, tx.eip712_to_type_data());
-        assert_eq!(typed_data_request.signature, sig);
+        assert_eq!(typed_data_request.signature, crate::SeismicSignature::Ecdsa(sig));
     }
 
     #[cfg(feature = "serde")]

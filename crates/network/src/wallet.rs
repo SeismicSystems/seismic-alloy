@@ -199,3 +199,7 @@ where
         N::sign_transaction_from(self, sender, tx).await
     }
 }
+
+#[cfg(test)]
+#[path = "wallet_tests.rs"]
+mod tests;

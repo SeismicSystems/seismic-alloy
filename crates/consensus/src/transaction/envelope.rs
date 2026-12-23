@@ -182,6 +182,43 @@ impl Hash for SeismicTxEnvelope {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a, Eip4844> arbitrary::Arbitrary<'a> for SeismicTxEnvelope<Eip4844>
+where
+    Eip4844: RlpEcdsaEncodableTx
+        + RlpEcdsaDecodableTx
+        + Clone
+        + serde::de::DeserializeOwned
+        + serde::Serialize
+        + SignableTransaction<Signature>
+        + arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        match u.int_in_range(0..=5)? {
+            0 => Ok(Self::Legacy(Signed::arbitrary(u)?)),
+            1 => {
+                let tx = TxEip2930::arbitrary(u)?;
+                let sig = SeismicSignature::arbitrary(u)?;
+                Ok(Self::Eip2930(SignableTransaction::<SeismicSignature>::into_signed(tx, sig)))
+            }
+            2 => {
+                let tx = TxEip1559::arbitrary(u)?;
+                let sig = SeismicSignature::arbitrary(u)?;
+                Ok(Self::Eip1559(SignableTransaction::<SeismicSignature>::into_signed(tx, sig)))
+            }
+            3 => Ok(Self::Eip4844(Signed::arbitrary(u)?)),
+            4 => Ok(Self::Eip7702(Signed::arbitrary(u)?)),
+            _ => {
+                let mut tx = TxSeismic::arbitrary(u)?;
+                let sig = SeismicSignature::arbitrary(u)?;
+                if sig.is_pq() {
+                    tx.authorization_list.clear();
+                }
+                Ok(Self::Seismic(SignableTransaction::<SeismicSignature>::into_signed(tx, sig)))
+            }
+        }
+    }
+}
 
 impl TryFrom<SeismicSigned<SeismicTypedTransaction>> for SeismicTxEnvelope {
     type Error = alloy_rlp::Error;
@@ -1108,9 +1145,12 @@ mod serde_from {
 }
 
 #[cfg(test)]
+#[path = "envelope_pq_tests.rs"]
+mod pq_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::SignableTransaction;
     use alloy_primitives::{Address, Signature, U256};
 
     #[cfg(feature = "serde")]
@@ -1141,7 +1181,9 @@ mod tests {
             b256!("25e7109ceb98168d95b09b18bbf6b685130e0562f233877d492b94eee0c5b6d1"),
             false,
         );
-        let tx_envelope = SeismicTxEnvelope::Seismic(tx.into_signed(sig));
+        let tx_envelope = SeismicTxEnvelope::Seismic(
+            SignableTransaction::<SeismicSignature>::into_signed(tx, sig.into()),
+        );
         let serialized = serde_json::to_string(&tx_envelope).unwrap();
         let deserialized: SeismicTxEnvelope = serde_json::from_str(&serialized).unwrap();
 
@@ -1162,7 +1204,7 @@ mod tests {
             access_list: Default::default(),
         };
         let sig = Signature::test_signature();
-        let tx_signed = tx.into_signed(sig);
+        let tx_signed = SignableTransaction::<Signature>::into_signed(tx, sig);
         let envelope: SeismicTxEnvelope = tx_signed.into();
         let encoded = envelope.encoded_2718();
         let mut slice = encoded.as_slice();
@@ -1185,7 +1227,11 @@ mod tests {
             authorization_list: vec![],
         };
         let sig = Signature::test_signature();
-        let envelope: SeismicTxEnvelope = SeismicTxEnvelope::Seismic(tx.into_signed(sig));
+        let envelope: SeismicTxEnvelope = SeismicTxEnvelope::Seismic(SignableTransaction::<
+            SeismicSignature,
+        >::into_signed(
+            tx, sig.into()
+        ));
         envelope.encoded_2718()
     }
 
