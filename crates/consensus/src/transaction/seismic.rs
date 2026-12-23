@@ -1942,8 +1942,8 @@ mod tests {
         };
 
         let mut buf = vec![];
-        tx.encode_for_signing(&mut buf);
-        assert_eq!(tx.payload_len_for_signature(), buf.len());
+        SignableTransaction::<Signature>::encode_for_signing(&tx, &mut buf);
+        assert_eq!(SignableTransaction::<Signature>::payload_len_for_signature(&tx), buf.len());
     }
 
     #[test]
@@ -1969,7 +1969,7 @@ mod tests {
         };
 
         let mut buf = vec![];
-        tx.encode_for_signing(&mut buf);
-        assert_eq!(tx.payload_len_for_signature(), buf.len());
+        SignableTransaction::<Signature>::encode_for_signing(&tx, &mut buf);
+        assert_eq!(SignableTransaction::<Signature>::payload_len_for_signature(&tx), buf.len());
     }
 }

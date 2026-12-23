@@ -16,6 +16,8 @@
 #[cfg(feature = "serde")]
 mod serde;
 mod signed;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use signed::seismic_tx_hash;
 pub use signed::{
@@ -129,6 +131,16 @@ impl PqSignature {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for PqSignature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let mut public_key = vec![0u8; MlDsa65::PUBLIC_KEY_LEN];
+        let mut signature = vec![0u8; MlDsa65::SIGNATURE_LEN];
+        u.fill_buffer(&mut public_key)?;
+        u.fill_buffer(&mut signature)?;
+        Ok(Self::new(public_key.into(), signature.into()))
+    }
+}
 
 /// A Seismic transaction signature: either classical Ethereum secp256k1 ECDSA or post-quantum
 /// ML-DSA-65.
@@ -322,6 +334,16 @@ impl SeismicSignature {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for SeismicSignature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        if bool::arbitrary(u)? {
+            Ok(Self::MlDsa65(PqSignature::arbitrary(u)?))
+        } else {
+            Ok(Self::Ecdsa(Signature::arbitrary(u)?))
+        }
+    }
+}
 
 /// Whether the transaction's type and shape allow a post-quantum (ML-DSA-65) signature: EIP-2930
 /// (`0x01`), EIP-1559 (`0x02`), or Seismic (`0x4A`) with an empty authorization list.
