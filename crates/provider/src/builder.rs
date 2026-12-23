@@ -372,3 +372,7 @@ fn unsigned_filler_chain() -> UnsignedFillers {
         GasFiller::default(),
     )
 }
+
+#[cfg(test)]
+#[path = "builder_tests.rs"]
+mod tests;

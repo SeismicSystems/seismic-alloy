@@ -384,9 +384,8 @@ impl Default for TxSeismicElements {
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for TxSeismicElements {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        // Fall back to default if we couldn't generate a valid key after several attempts
         Ok(Self {
-            encryption_pubkey: Self::default().encryption_pubkey,
+            encapsulated_key: Self::default().encapsulated_key,
             message_version: u8::arbitrary(u)?,
             encryption_nonce: U96::arbitrary(u)?,
             recent_block_hash: B256::arbitrary(u)?,
@@ -1236,31 +1235,14 @@ pub(super) mod serde_bincode_compat {
 mod tests {
     use std::str::FromStr;
 
-    use alloy_primitives::{
-        b256,
-        hex::{self, FromHex},
-        Address, FixedBytes, Signature,
-    };
-    use seismic_crypto::well_known_tx_io_keypair;
+    use alloy_primitives::{hex, hex::FromHex, Address, FixedBytes, Signature};
+    use k256::ecdsa::SigningKey;
+    use seismic_crypto::pq::TxIoKeypair;
 
     use super::*;
 
-    #[cfg(feature = "serde")]
-    use k256::ecdsa::SigningKey;
-
-    #[test]
-    fn test_encode_decode_public_key() {
-        let pubkey = TxSeismicElements::get_rand_encryption_keypair().public_key();
-        let encoded = pubkey.serialize();
-        let decoded = PublicKey::from_slice(&encoded).unwrap();
-        assert_eq!(pubkey, decoded);
-    }
-
     #[test]
     fn test_encode_decode_seismic() {
-        let hash: B256 =
-            b256!("0x0ab8171bc80a2c7084acbf40ef24b30bb67512c58317a764cf00afaecf0c5207");
-
         let tx = TxSeismic {
             gas_payment: GasPayment::Auto,
             chain_id: 4u64,
@@ -1274,61 +1256,35 @@ mod tests {
             authorization_list: vec![],
         };
 
-        let sig = Signature::from_scalars_and_parity(
-            b256!("840cfc572845f5786e702984c2a582528cad4b49b2a10b9db1be7fca90058565"),
-            b256!("25e7109ceb98168d95b09b18bbf6b685130e0562f233877d492b94eee0c5b6d1"),
-            false,
-        );
+        let sig = sign_hash(tx.signature_hash().as_slice());
 
         let mut buf = vec![];
         tx.rlp_encode_signed(&sig, &mut buf);
-        let decoded = TxSeismic::rlp_decode_signed(&mut &buf[..]).unwrap();
+        let decoded = TxSeismic::rlp_decode_signed(&mut buf.as_slice()).unwrap();
         assert_eq!(decoded, tx.clone().into_signed(sig));
         assert_eq!(decoded.tx().clone(), tx.clone());
-        assert_eq!(*decoded.hash(), hash);
-
-        #[cfg(feature = "k256")]
-        {
-            let signer = decoded.recover_signer().unwrap();
-            assert_eq!(
-                signer,
-                Address::from_slice(&hex!("6db00eb8daa8e55e0d55c15218c4b98b6222d385"))
-            );
-        }
+        assert_eq!(decoded.hash(), &tx.tx_hash(&sig));
     }
 
-    #[cfg(feature = "serde")]
     fn get_signing_private_key() -> SigningKey {
         let private_key_bytes =
             hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
-        let signing_key =
-            SigningKey::from_bytes(&private_key_bytes.into()).expect("Invalid private key");
-        signing_key
+        SigningKey::from_bytes(&private_key_bytes.into()).expect("Invalid private key")
     }
 
-    #[cfg(feature = "serde")]
     fn get_signing_address() -> Address {
-        Address::from_public_key(&get_signing_private_key().verifying_key())
+        Address::from_public_key(get_signing_private_key().verifying_key())
     }
 
-    #[cfg(feature = "serde")]
     /// Sign a seismic transaction
     fn sign_hash(msg: &[u8]) -> Signature {
-        let _signature = get_signing_private_key()
-            .clone()
-            .sign_prehash_recoverable(msg)
-            .expect("Failed to sign");
-
-        let recoverid = _signature.1;
-        let _signature = _signature.0;
-
-        let signature = Signature::new(
-            U256::from_be_slice(_signature.r().to_bytes().as_ref()),
-            U256::from_be_slice(_signature.s().to_bytes().as_ref()),
+        let (signature, recoverid) =
+            get_signing_private_key().sign_prehash_recoverable(msg).expect("Failed to sign");
+        Signature::new(
+            U256::from_be_slice(signature.r().to_bytes().as_ref()),
+            U256::from_be_slice(signature.s().to_bytes().as_ref()),
             recoverid.is_y_odd(),
-        );
-
-        signature
+        )
     }
 
     #[cfg(feature = "serde")]
@@ -1343,7 +1299,7 @@ mod tests {
             to: TxKind::Create,
             value: U256::from(1000000000000000u64),
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: TxSeismicElements::get_rand_encryption_keypair().public_key(),
+                encapsulated_key: TxSeismicElements::default().encapsulated_key,
                 encryption_nonce: U96::from(1),
                 message_version: 2,
                 recent_block_hash: B256::from_slice(&hex!("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")),
@@ -1359,10 +1315,10 @@ mod tests {
 
         // signing
         let signature_hash = tx.signature_hash();
-        let sig = sign_hash(&signature_hash.as_slice());
+        let sig = sign_hash(signature_hash.as_slice());
 
         assert_eq!(
-            Address::from_public_key(&sig.recover_from_prehash(&signature_hash).unwrap()),
+            sig.recover_address_from_prehash(&signature_hash).unwrap(),
             get_signing_address()
         );
 
@@ -1392,7 +1348,7 @@ mod tests {
             ))),
             value: U256::MAX,
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: TxSeismicElements::get_rand_encryption_keypair().public_key(),
+                encapsulated_key: TxSeismicElements::default().encapsulated_key,
                 message_version: u8::MAX,
                 encryption_nonce: U96::MAX,
                 recent_block_hash: B256::repeat_byte(0xff),
@@ -1423,7 +1379,7 @@ mod tests {
             to: TxKind::Call(Address::ZERO),
             value: U256::from(1u64),
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: TxSeismicElements::default().encryption_pubkey,
+                encapsulated_key: TxSeismicElements::default().encapsulated_key,
                 encryption_nonce: U96::from(1),
                 message_version: 2,
                 recent_block_hash: B256::ZERO,
@@ -1442,6 +1398,20 @@ mod tests {
         assert_eq!(decoded, tx);
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn typed_request_commits_to_its_domain_and_authorization_list() {
+        let tx = TxSeismic { seismic_elements: TxSeismicElements::default(), ..Default::default() };
+        let mut data = tx.eip712_to_type_data();
+        assert_eq!(TxSeismic::eip712_decode(&data).unwrap(), tx);
+        data.domain.name = Some("Another application".into());
+        assert!(TxSeismic::eip712_decode(&data).is_err());
+
+        let mut data = tx.eip712_to_type_data();
+        data.message["authorizationListHash"] = serde_json::json!(B256::ZERO);
+        assert!(TxSeismic::eip712_decode(&data).is_err());
+    }
+
     // Verify that isCreate=true with a non-zero `to` address is rejected.
     #[cfg(feature = "serde")]
     #[test]
@@ -1456,7 +1426,7 @@ mod tests {
             to: TxKind::Create,
             value: U256::ZERO,
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: TxSeismicElements::default().encryption_pubkey,
+                encapsulated_key: TxSeismicElements::default().encapsulated_key,
                 encryption_nonce: U96::from(1),
                 message_version: 2,
                 recent_block_hash: B256::ZERO,
@@ -1495,7 +1465,7 @@ mod tests {
             to: TxKind::Call(Address::with_last_byte(1)),
             value: U256::ZERO,
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: TxSeismicElements::default().encryption_pubkey,
+                encapsulated_key: TxSeismicElements::default().encapsulated_key,
                 encryption_nonce: U96::from(1),
                 message_version: 2,
                 recent_block_hash: B256::ZERO,
@@ -1535,7 +1505,7 @@ mod tests {
             value: U256::from_str("1000000000000000").unwrap(),
             input: Bytes::from_str("0x4e69e56c3bb999b8c98772ebb32aebcbd43b33e9e65a46333dfe6636f37f3009e93bad334235aec73bd54d11410e64eb2cab4da8").unwrap(),
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: PublicKey::from_str("028e76821eb4d77fd30223ca971c49738eb5b5b71eabe93f96b348fdce788ae5a0").unwrap(),
+                encapsulated_key: Bytes::from_str("028e76821eb4d77fd30223ca971c49738eb5b5b71eabe93f96b348fdce788ae5a0").unwrap(),
                 encryption_nonce: U96::from_str("0x7da3a99bf0f90d56551d99ea").unwrap(),
                 message_version: 2,
                 recent_block_hash: B256::from_slice(&hex!("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")),
@@ -1544,35 +1514,12 @@ mod tests {
             },
             authorization_list: vec![],
         };
-        let signature = {
-            let r_bytes =
-                hex::decode("e93185920818650416b4b0cc953c48f59fd9a29af4b7e1c4b1ac4824392f9220")
-                    .unwrap();
-            let s_bytes =
-                hex::decode("79b76b064a83d423997b7234c575588f60da5d3e1e0561eff9804eb04c23789a")
-                    .unwrap();
-            let mut r_padded = [0u8; 32];
-            let mut s_padded = [0u8; 32];
-            let r_start = 32 - r_bytes.len();
-            let s_start = 32 - s_bytes.len();
-
-            r_padded[r_start..].copy_from_slice(&r_bytes);
-            s_padded[s_start..].copy_from_slice(&s_bytes);
-
-            let r = U256::from_be_bytes(r_padded);
-            let s = U256::from_be_bytes(s_padded);
-
-            Signature::new(r, s, false)
-        };
-        let signed = tx.clone().into_signed(signature);
-        let signed_hash = signed.hash();
-
-        let expected_tx_hash = FixedBytes::<32>::from_hex(
-            "0x620ee20426cbb00bb7ea494cd08567ffdff9f022df3e00e4438d0a026e6917d3",
+        let expected_signature_hash = FixedBytes::<32>::from_hex(
+            "0xfeb044e5cd41590d160355bf8f4fbf54b24383f6fd413f76554fd20bc5437821",
         )
         .unwrap();
 
-        assert_eq!(signed_hash, &expected_tx_hash);
+        assert_eq!(tx.signature_hash(), expected_signature_hash);
     }
 
     /// The EIP-712 signing hash must commit to the authorization list, so appending or replacing
@@ -1594,7 +1541,7 @@ mod tests {
             value: U256::from(1u64),
             input: Bytes::default(),
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: TxSeismicElements::default().encryption_pubkey,
+                encapsulated_key: TxSeismicElements::default().encapsulated_key,
                 encryption_nonce: U96::from(1),
                 message_version: 2,
                 recent_block_hash: B256::ZERO,
@@ -1610,10 +1557,7 @@ mod tests {
         // The signer legitimately signs the base (empty auth list) transaction.
         let base_hash = base.eip712_signature_hash();
         let sig = sign_hash(base_hash.as_slice());
-        assert_eq!(
-            Address::from_public_key(&sig.recover_from_prehash(&base_hash).unwrap()),
-            get_signing_address()
-        );
+        assert_eq!(sig.recover_address_from_prehash(&base_hash).unwrap(), get_signing_address());
 
         // Attacker appends an authorization tuple (the griefing mutation).
         let auth = Authorization {
@@ -1628,30 +1572,24 @@ mod tests {
         // The auth list is now bound into the signing hash, so it changed...
         let tampered_hash = tampered.eip712_signature_hash();
         assert_ne!(base_hash, tampered_hash);
-        // ...and the original signature no longer recovers to the real signer.
+        // ...and the original signature no longer recovers the signer.
         assert_ne!(
-            Address::from_public_key(&sig.recover_from_prehash(&tampered_hash).unwrap()),
+            sig.recover_address_from_prehash(&tampered_hash).unwrap(),
             get_signing_address()
         );
     }
 
     #[cfg(feature = "serde")]
     #[test]
-    fn test_pubkey_with_prefix_hex() {
-        let without_prefix_pubkey =
-            "\"03c5e6d6b9916ee954b9724be6e31623c80c1fbe598aac48dcc075a7023077d44b\"";
-        let key: PublicKey = serde_json::from_str(without_prefix_pubkey).unwrap();
-
-        let raw = "{\"encryptionPubkey\":\"0x03c5e6d6b9916ee954b9724be6e31623c80c1fbe598aac48dcc075a7023077d44b\",\"encryptionNonce\":\"0x5ca801ecf9742c75e30cb9ed\",\"messageVersion\":\"0x0\",\"recentBlockHash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expiresAtBlock\":\"0x0\",\"signedRead\":false}";
-
-        let with_prefix_pubkey: TxSeismicElements = serde_json::from_str(raw).unwrap();
-        assert_eq!(with_prefix_pubkey.encryption_pubkey, key);
+    fn test_seismic_elements_json() {
+        let raw = "{\"encapsulatedKey\":\"0x03c5e6\",\"encryptionNonce\":\"0x5ca801ecf9742c75e30cb9ed\",\"messageVersion\":\"0x0\",\"recentBlockHash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expiresAtBlock\":\"0x0\",\"signedRead\":false}";
+        let elements: TxSeismicElements = serde_json::from_str(raw).unwrap();
+        assert_eq!(elements.encapsulated_key, Bytes::from_static(&hex!("03c5e6")));
 
         // Test backward compatibility with old field name
-        let raw_old = "{\"encryptionPubkey\":\"0x03c5e6d6b9916ee954b9724be6e31623c80c1fbe598aac48dcc075a7023077d44b\",\"encryptionNonce\":\"0x5ca801ecf9742c75e30cb9ed\",\"messageVersion\":\"0x0\",\"recentBlockHash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"expirationBlock\":\"0x0\",\"signedRead\":false}";
-        let with_old_field: TxSeismicElements = serde_json::from_str(raw_old).unwrap();
-        assert_eq!(with_old_field.encryption_pubkey, key);
-        assert_eq!(with_old_field.expires_at_block, 0);
+        let with_old_field: TxSeismicElements =
+            serde_json::from_str(&raw.replace("expiresAtBlock", "expirationBlock")).unwrap();
+        assert_eq!(with_old_field, elements);
     }
 
     #[cfg(feature = "serde")]
@@ -1748,12 +1686,8 @@ mod tests {
 
     #[test]
     fn test_encrypt_empty_bytes() {
-        let sender = Address::ZERO;
-        let seismic_elements = TxSeismicElements::default();
+        let (tx_io_sk, _, seismic_elements, tx_metadata) = response_fixture();
         let empty_bytes = Bytes::new();
-
-        let tx_io_sk = well_known_tx_io_keypair().secret_key();
-        let tx_metadata = TxSeismicMetadata::example(seismic_elements.clone(), sender);
 
         let result =
             seismic_elements.encrypt_response(&tx_io_sk, &empty_bytes, &tx_metadata).unwrap();
@@ -1763,27 +1697,16 @@ mod tests {
 
     #[test]
     fn test_request_and_response_use_distinct_traffic_keys() {
-        let network_keypair = well_known_tx_io_keypair();
-        let (network_sk, network_pk) = (network_keypair.secret_key(), network_keypair.public_key());
-        let client_sk = SecretKey::from_slice(&[1u8; 32]).unwrap();
-        let client_pk = client_sk.public_key(&Secp256k1::new());
-        let elements = TxSeismicElements {
-            encryption_pubkey: client_pk,
-            encryption_nonce: U96::from(42),
-            signed_read: true,
-            ..Default::default()
-        };
-        let metadata = TxSeismicMetadata::example(elements, Address::ZERO);
+        let (network_sk, shared_secret, elements, metadata) = response_fixture();
         let plaintext = Bytes::from_static(b"same plaintext in both directions");
 
-        let request =
-            elements.client_encrypt(&plaintext, &network_pk, &client_sk, &metadata).unwrap();
+        let request = elements.client_encrypt(&plaintext, &shared_secret, &metadata).unwrap();
         let decrypted_request = elements.decrypt_request(&network_sk, &request, &metadata).unwrap();
         assert_eq!(decrypted_request, plaintext.as_ref());
 
         let response = elements.encrypt_response(&network_sk, &plaintext, &metadata).unwrap();
         let decrypted_response =
-            elements.client_decrypt(&response, &network_pk, &client_sk, &metadata).unwrap();
+            elements.client_decrypt(&response, &shared_secret, &metadata).unwrap();
         assert_eq!(decrypted_response, plaintext);
 
         assert_ne!(request, response);
@@ -1793,28 +1716,28 @@ mod tests {
         disguised.extend_from_slice(&[0u8; AESGCM_NONCE_SIZE]);
         disguised.extend_from_slice(&request);
         assert!(elements
-            .client_decrypt(&Bytes::from(disguised), &network_pk, &client_sk, &metadata)
+            .client_decrypt(&Bytes::from(disguised), &shared_secret, &metadata)
             .is_err());
     }
 
-    fn response_fixture() -> (SecretKey, PublicKey, SecretKey, TxSeismicElements, TxSeismicMetadata)
+    fn response_fixture() -> (TxDecapsulationKey, SharedSecret, TxSeismicElements, TxSeismicMetadata)
     {
-        let network_keypair = well_known_tx_io_keypair();
-        let (network_sk, network_pk) = (network_keypair.secret_key(), network_keypair.public_key());
-        let client_sk = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let network_keypair = TxIoKeypair::well_known();
+        let (encapsulated_key, shared_secret) =
+            TxSeismicElements::encapsulate(network_keypair.public_key()).unwrap();
         let elements = TxSeismicElements {
-            encryption_pubkey: client_sk.public_key(&Secp256k1::new()),
+            encapsulated_key,
             encryption_nonce: U96::from(42),
             signed_read: true,
             ..Default::default()
         };
-        let metadata = TxSeismicMetadata::example(elements, Address::ZERO);
-        (network_sk, network_pk, client_sk, elements, metadata)
+        let metadata = TxSeismicMetadata::example(elements.clone(), Address::ZERO);
+        (network_keypair.secret_key().clone(), shared_secret, elements, metadata)
     }
 
     #[test]
     fn test_response_is_version_and_iv_prefixed() {
-        let (network_sk, network_pk, client_sk, elements, metadata) = response_fixture();
+        let (network_sk, shared_secret, elements, metadata) = response_fixture();
         let plaintext = Bytes::from_static(b"32-byte-ish signed read result..");
 
         let response = elements.encrypt_response(&network_sk, &plaintext, &metadata).unwrap();
@@ -1822,7 +1745,7 @@ mod tests {
         assert_eq!(response[0], RESPONSE_FORMAT_VERSION);
         assert_eq!(response.len(), 1 + AESGCM_NONCE_SIZE + plaintext.len() + 16);
         assert_eq!(
-            elements.client_decrypt(&response, &network_pk, &client_sk, &metadata).unwrap(),
+            elements.client_decrypt(&response, &shared_secret, &metadata).unwrap(),
             plaintext
         );
     }
@@ -1830,7 +1753,7 @@ mod tests {
     /// Two executions of one signed read must not share a keystream (SEI-369).
     #[test]
     fn test_repeated_responses_do_not_reuse_keystream() {
-        let (network_sk, network_pk, client_sk, elements, metadata) = response_fixture();
+        let (network_sk, shared_secret, elements, metadata) = response_fixture();
 
         // Same plaintext twice: under a client-supplied IV these were byte-identical.
         let plaintext = Bytes::from_static(b"balance = 5000");
@@ -1851,13 +1774,13 @@ mod tests {
         assert_ne!(cipher_xor, plain_xor);
 
         for c in [&a, &b, &c1] {
-            assert!(elements.client_decrypt(c, &network_pk, &client_sk, &metadata).is_ok());
+            assert!(elements.client_decrypt(c, &shared_secret, &metadata).is_ok());
         }
     }
 
     #[test]
     fn test_response_iv_is_authenticated() {
-        let (network_sk, network_pk, client_sk, elements, metadata) = response_fixture();
+        let (network_sk, shared_secret, elements, metadata) = response_fixture();
         let plaintext = Bytes::from_static(b"private value");
 
         let mut tampered =
@@ -1866,27 +1789,25 @@ mod tests {
         assert_eq!(tampered[0], RESPONSE_FORMAT_VERSION);
 
         assert!(elements
-            .client_decrypt(&Bytes::from(tampered), &network_pk, &client_sk, &metadata)
+            .client_decrypt(&Bytes::from(tampered), &shared_secret, &metadata)
             .is_err());
     }
 
     #[test]
     fn test_response_shorter_than_the_envelope_is_rejected() {
-        let (_, network_pk, client_sk, elements, metadata) = response_fixture();
+        let (_, shared_secret, elements, metadata) = response_fixture();
         let mut truncated = vec![RESPONSE_FORMAT_VERSION];
         truncated.extend_from_slice(&[0u8; MIN_RESPONSE_LEN - 2]);
         let truncated = Bytes::from(truncated);
 
-        let err = elements
-            .client_decrypt(&truncated, &network_pk, &client_sk, &metadata)
-            .unwrap_err()
-            .to_string();
+        let err =
+            elements.client_decrypt(&truncated, &shared_secret, &metadata).unwrap_err().to_string();
         assert!(err.contains("shorter than the"), "{err}");
     }
 
     #[test]
     fn test_unknown_response_version_is_rejected() {
-        let (network_sk, network_pk, client_sk, elements, metadata) = response_fixture();
+        let (network_sk, shared_secret, elements, metadata) = response_fixture();
         let plaintext = Bytes::from_static(b"private value");
 
         let mut response =
@@ -1894,7 +1815,7 @@ mod tests {
         response[0] = RESPONSE_FORMAT_VERSION.wrapping_add(1);
 
         let err = elements
-            .client_decrypt(&Bytes::from(response), &network_pk, &client_sk, &metadata)
+            .client_decrypt(&Bytes::from(response), &shared_secret, &metadata)
             .unwrap_err()
             .to_string();
         assert!(err.contains("unsupported signed-read response format"), "{err}");
@@ -1902,7 +1823,7 @@ mod tests {
 
     #[test]
     fn test_min_response_len_matches_an_empty_envelope() {
-        let (network_sk, _, _, elements, metadata) = response_fixture();
+        let (network_sk, _, elements, metadata) = response_fixture();
 
         let response = elements.encrypt_response(&network_sk, &Bytes::new(), &metadata).unwrap();
 
@@ -1911,7 +1832,7 @@ mod tests {
 
     #[test]
     fn test_response_aad_binds_the_version() {
-        let (_, _, _, _, metadata) = response_fixture();
+        let (_, _, _, metadata) = response_fixture();
 
         let base = metadata.encode_as_aad();
         let bound = metadata.encode_response_aad(RESPONSE_FORMAT_VERSION);
@@ -1924,28 +1845,25 @@ mod tests {
 
     #[test]
     fn test_empty_response_round_trips_as_a_full_envelope() {
-        let (network_sk, network_pk, client_sk, elements, metadata) = response_fixture();
+        let (network_sk, shared_secret, elements, metadata) = response_fixture();
         let empty = Bytes::new();
 
         let response = elements.encrypt_response(&network_sk, &empty, &metadata).unwrap();
         assert_eq!(response.len(), MIN_RESPONSE_LEN);
-        assert!(elements
-            .client_decrypt(&response, &network_pk, &client_sk, &metadata)
-            .unwrap()
-            .is_empty());
+        assert!(elements.client_decrypt(&response, &shared_secret, &metadata).unwrap().is_empty());
     }
 
     /// An intercepted response truncated to nothing must not authenticate as an empty result.
     #[test]
     fn test_truncated_response_is_not_accepted_as_empty() {
-        let (network_sk, network_pk, client_sk, elements, metadata) = response_fixture();
+        let (network_sk, shared_secret, elements, metadata) = response_fixture();
         let plaintext = Bytes::from_static(b"secretBalance=1000000");
 
         let response = elements.encrypt_response(&network_sk, &plaintext, &metadata).unwrap();
 
         for stripped in [Bytes::new(), response.slice(..MIN_RESPONSE_LEN - 1)] {
             let err = elements
-                .client_decrypt(&stripped, &network_pk, &client_sk, &metadata)
+                .client_decrypt(&stripped, &shared_secret, &metadata)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("shorter than the"), "{err}");
@@ -1957,7 +1875,10 @@ mod tests {
         // similar test to seismic-viem-test's trace.ts
         let plaintext = Bytes::from_str("0xdeadbeef").unwrap();
         let seismic_elements = TxSeismicElements {
-            encryption_pubkey: well_known_tx_io_keypair().public_key(),
+            encapsulated_key: Bytes::from_str(
+                "028e76821eb4d77fd30223ca971c49738eb5b5b71eabe93f96b348fdce788ae5a0",
+            )
+            .unwrap(),
             encryption_nonce: U96::MAX,
             message_version: 0,
             recent_block_hash: FixedBytes::<32>::from_str(
@@ -1967,7 +1888,7 @@ mod tests {
             expires_at_block: 100,
             signed_read: false,
         };
-        let secret_key = well_known_tx_io_keypair().secret_key();
+        let shared_secret = SharedSecret::from_bytes([7u8; 32]);
         let orig_decoded_tx = TxSeismic {
             gas_payment: GasPayment::Auto,
             chain_id: 31337u64,
@@ -1976,7 +1897,7 @@ mod tests {
             gas_limit: 30_000_000,
             to: Address::ZERO.into(),
             value: U256::from(1u64),
-            seismic_elements,
+            seismic_elements: seismic_elements.clone(),
             input: plaintext.clone(),
             authorization_list: vec![],
         };
@@ -1985,15 +1906,9 @@ mod tests {
         let encoded_metadata = Bytes::from(tx_metadata.encode_as_aad());
         let expected_emd = Bytes::from_hex("0xf88294f39fd6e51aad88f6f4ce6ab8827279cfffb92266827a698094000000000000000000000000000000000000000001a1028e76821eb4d77fd30223ca971c49738eb5b5b71eabe93f96b348fdce788ae5a08cffffffffffffffffffffffff80a03a7c05da853bd4c4683023e3ba72a81e1015a60aab8b12218f033c0d6544d10e6480").unwrap();
         assert_eq!(encoded_metadata, expected_emd);
-        let encrypted_calldata = seismic_elements
-            .client_encrypt(
-                &plaintext,
-                &well_known_tx_io_keypair().public_key(),
-                &secret_key,
-                &tx_metadata,
-            )
-            .unwrap();
-        let expected_ecd = Bytes::from_hex("0x12fbf3f819e7ae972bfedfc6a5a249983ae527e0").unwrap();
+        let encrypted_calldata =
+            seismic_elements.client_encrypt(&plaintext, &shared_secret, &tx_metadata).unwrap();
+        let expected_ecd = Bytes::from_hex("0xe27beaf6214f7030152e8a69db4de44fdac05865").unwrap();
         assert_eq!(encrypted_calldata, expected_ecd);
     }
 
@@ -2009,7 +1924,7 @@ mod tests {
             to: TxKind::Create,
             value: U256::from(1000000000000000u64),
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: TxSeismicElements::get_rand_encryption_keypair().public_key(),
+                encapsulated_key: TxSeismicElements::default().encapsulated_key,
                 encryption_nonce: U96::from(1),
                 message_version: 2, // EIP-712 mode
                 recent_block_hash: B256::ZERO,
@@ -2036,7 +1951,7 @@ mod tests {
             to: TxKind::Call(Address::ZERO),
             value: U256::from(1u64),
             seismic_elements: TxSeismicElements {
-                encryption_pubkey: TxSeismicElements::get_rand_encryption_keypair().public_key(),
+                encapsulated_key: TxSeismicElements::default().encapsulated_key,
                 encryption_nonce: U96::from(1),
                 message_version: 0, // legacy mode
                 recent_block_hash: B256::ZERO,
