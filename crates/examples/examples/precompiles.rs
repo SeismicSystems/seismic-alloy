@@ -19,7 +19,7 @@ use seismic_prelude::client::*;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let anvil = Anvil::at("sanvil").spawn();
-    let signer: PrivateKeySigner = anvil.keys()[1].clone().into();
+    let signer = PqSigner::from_seed(&anvil.keys()[1].to_bytes().into());
     let wallet = SeismicWallet::<SeismicFoundry>::from(signer);
 
     let provider = SeismicProviderBuilder::new()

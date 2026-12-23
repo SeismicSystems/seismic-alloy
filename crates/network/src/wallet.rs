@@ -1,18 +1,28 @@
-//! A wallet capable of signing any transaction for the Seismic network.
+//! A wallet capable of signing transactions for the Seismic network with either
+//! post-quantum (ML-DSA-65, recommended default) or classical ECDSA signers.
+
+#[path = "signer.rs"]
+mod signer;
+
+pub use signer::{EcdsaSigner, PqSigner, SeismicTxSigner};
+
 use crate::seismic_network::SeismicNetwork;
 use alloy_consensus::SignableTransaction;
-use alloy_network::{NetworkWallet, TxSigner};
+use alloy_network::NetworkWallet;
 use alloy_primitives::{map::AddressHashMap, Address, Signature};
+use alloy_signer::Signer;
+use seismic_alloy_consensus::SeismicSignature;
 use std::sync::Arc;
 
-/// A wallet capable of signing any transaction for the Seismic network.
+/// A wallet capable of signing transactions for the Seismic network with either
+/// post-quantum ([`PqSigner`], recommended) or classical ECDSA ([`EcdsaSigner`]) signers.
 #[derive(Clone)]
 pub struct SeismicWallet<N: SeismicNetwork>
 where
     N::UnsignedTx: Send + Sync,
 {
     default: Address,
-    signers: AddressHashMap<Arc<dyn TxSigner<Signature> + Send + Sync>>,
+    signers: AddressHashMap<Arc<dyn SeismicTxSigner>>,
     _network: std::marker::PhantomData<N>,
 }
 
@@ -34,7 +44,7 @@ where
     N::UnsignedTx: Send + Sync,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EthereumWallet")
+        f.debug_struct("SeismicWallet")
             .field("default_signer", &self.default)
             .field("credentials", &self.signers.len())
             .finish()
@@ -44,7 +54,7 @@ where
 impl<N: SeismicNetwork, S> From<S> for SeismicWallet<N>
 where
     N::UnsignedTx: Send + Sync,
-    S: TxSigner<Signature> + Send + Sync + 'static,
+    S: SeismicTxSigner + 'static,
 {
     fn from(signer: S) -> Self {
         Self::new(signer)
@@ -55,37 +65,61 @@ impl<N: SeismicNetwork> SeismicWallet<N>
 where
     N::UnsignedTx: Send + Sync,
 {
-    /// Create a new signer with the given signer as the default signer.
+    /// Create a new wallet with the given signer as the default signer.
     pub fn new<S>(signer: S) -> Self
     where
-        S: TxSigner<Signature> + Send + Sync + 'static,
+        S: SeismicTxSigner + 'static,
     {
         let mut this = Self::default();
         this.register_default_signer(signer);
         this
     }
 
-    /// Register a new signer on this object. This signer will be used to sign
-    /// [`TransactionRequest`] and [`TypedTransaction`] object that specify the
+    /// Create a new wallet backed by a post-quantum [`PqSigner`] derived from `seed`.
+    pub fn from_pq_seed(seed: &[u8; 32]) -> Self {
+        Self::new(PqSigner::from_seed(seed))
+    }
+
+    /// Create a new wallet backed by a classical ECDSA signer (e.g.
+    /// [`alloy_signer_local::PrivateKeySigner`]).
+    pub fn from_ecdsa_signer<S>(signer: S) -> Self
+    where
+        S: Signer<Signature> + Send + Sync + 'static,
+    {
+        Self::new(EcdsaSigner::new(signer))
+    }
+
+    /// Register a new signer on this wallet. This signer will be used to sign
+    /// [`TransactionRequest`] and [`TypedTransaction`] objects that specify the
     /// signer's address in the `from` field.
     ///
     /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
+    /// [`TypedTransaction`]: alloy_consensus::TypedTransaction
     pub fn register_signer<S>(&mut self, signer: S)
     where
-        S: TxSigner<Signature> + Send + Sync + 'static,
+        S: SeismicTxSigner + 'static,
     {
         self.signers.insert(signer.address(), Arc::new(signer));
     }
 
-    /// Register a new signer on this object, and set it as the default signer.
+    /// Register a classical ECDSA signer on this wallet.
+    pub fn register_ecdsa_signer<S>(&mut self, signer: S)
+    where
+        S: Signer<Signature> + Send + Sync + 'static,
+    {
+        self.register_signer(EcdsaSigner::new(signer));
+    }
+
+    /// Register a new signer on this wallet, and set it as the default signer.
     /// This signer will be used to sign [`TransactionRequest`] and
     /// [`TypedTransaction`] objects that do not specify a signer address in the
     /// `from` field.
     ///
     /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
+    /// [`TypedTransaction`]: alloy_consensus::TypedTransaction
     pub fn register_default_signer<S>(&mut self, signer: S)
     where
-        S: TxSigner<Signature> + Send + Sync + 'static,
+        S: SeismicTxSigner + 'static,
     {
         self.default = signer.address();
         self.register_signer(signer);
@@ -93,15 +127,7 @@ where
 
     /// Sets the default signer to the given address.
     ///
-    /// The default signer is used to sign [`TransactionRequest`] and [`TypedTransaction`] objects
-    /// that do not specify a signer address in the `from` field.
-    ///
     /// The provided address must be a registered signer otherwise an error is returned.
-    ///
-    /// If you're looking to add a new signer and set it as default, use
-    /// [`EthereumWallet::register_default_signer`].
-    ///
-    /// [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
     pub fn set_default_signer(&mut self, address: Address) -> alloy_signer::Result<()> {
         if self.signers.contains_key(&address) {
             self.default = address;
@@ -114,24 +140,31 @@ where
     }
 
     /// Get the default signer.
-    pub fn default_signer(&self) -> Arc<dyn TxSigner<Signature> + Send + Sync + 'static> {
+    pub fn default_signer(&self) -> Arc<dyn SeismicTxSigner> {
         self.signers.get(&self.default).cloned().expect("invalid signer")
     }
 
     /// Get the signer for the given address.
-    pub fn signer_by_address(
-        &self,
-        address: Address,
-    ) -> Option<Arc<dyn TxSigner<Signature> + Send + Sync + 'static>> {
+    pub fn signer_by_address(&self, address: Address) -> Option<Arc<dyn SeismicTxSigner>> {
         self.signers.get(&address).cloned()
+    }
+
+    /// Returns `true` if `address` is registered as a post-quantum (ML-DSA-65) signer.
+    pub fn is_pq_signer(&self, address: Address) -> bool {
+        self.signers.get(&address).is_some_and(|s| s.is_pq())
+    }
+
+    /// Returns `true` if the default signer is a post-quantum (ML-DSA-65) signer.
+    pub fn is_default_pq(&self) -> bool {
+        self.is_pq_signer(self.default)
     }
 
     #[doc(alias = "sign_tx_inner")]
     pub(crate) async fn sign_transaction_inner(
         &self,
         sender: Address,
-        tx: &mut dyn SignableTransaction<Signature>,
-    ) -> alloy_signer::Result<Signature> {
+        tx: &mut dyn SignableTransaction<SeismicSignature>,
+    ) -> alloy_signer::Result<SeismicSignature> {
         self.signer_by_address(sender)
             .ok_or_else(|| {
                 alloy_signer::Error::other(format!("Missing signing credential for {sender}"))
@@ -166,3 +199,7 @@ where
         N::sign_transaction_from(self, sender, tx).await
     }
 }
+
+#[cfg(test)]
+#[path = "wallet_tests.rs"]
+mod tests;

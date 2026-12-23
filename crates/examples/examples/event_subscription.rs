@@ -37,7 +37,7 @@ sol! {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Use block_time(2) so events get mined predictably.
     let anvil = Anvil::at("sanvil").block_time(2).spawn();
-    let signer: PrivateKeySigner = anvil.keys()[1].clone().into();
+    let signer = PqSigner::from_seed(&anvil.keys()[1].to_bytes().into());
     let wallet = SeismicWallet::<SeismicFoundry>::from(signer);
 
     // Signed HTTP provider for sending transactions.
