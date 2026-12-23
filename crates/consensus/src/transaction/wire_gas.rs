@@ -78,3 +78,6 @@ impl WireGas {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -45,7 +45,7 @@ use alloy_node_bindings::{Anvil, AnvilInstance};
 use alloy_primitives::{address, hex, keccak256, Address, Bytes, FixedBytes, TxKind, B256, U256};
 use alloy_provider::{ext::AnvilApi, fillers::TxFiller, Provider, SendableTx};
 use alloy_rpc_types_eth::Filter;
-use alloy_signer_local::{coins_bip39::English, MnemonicBuilder};
+use alloy_signer_local::{coins_bip39::English, MnemonicBuilder, PrivateKeySigner};
 use alloy_sol_types::{sol, SolEvent};
 use futures_util::StreamExt;
 use seismic_alloy_consensus::{SeismicReceiptEnvelope, ML_DSA_65_SIGNATURE_GAS};
@@ -82,17 +82,21 @@ enum SigningMethod {
 
 impl SigningMethod {
     /// The dev account on the derivation path for this signing scheme.
-    fn wallet(self, index: usize) -> SeismicWallet<SeismicFoundry> {
+    fn dev_key(self, index: usize) -> PrivateKeySigner {
         let path = match self {
             Self::Ecdsa => format!("m/44'/60'/0'/0/{index}"),
             Self::MlDsa65 => format!("m/44'/5124'/0'/0'/{index}'"),
         };
-        let key = MnemonicBuilder::<English>::default()
+        MnemonicBuilder::<English>::default()
             .phrase(TEST_MNEMONIC)
             .derivation_path(path)
             .unwrap()
             .build()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn wallet(self, index: usize) -> SeismicWallet<SeismicFoundry> {
+        let key = self.dev_key(index);
         match self {
             Self::Ecdsa => SeismicWallet::from_ecdsa_signer(key),
             Self::MlDsa65 => SeismicWallet::from(PqSigner::from_seed(&key.to_bytes().0)),
@@ -120,6 +124,7 @@ macro_rules! signing_method_tests {
             signing_method_tests!(@tests $signing;
                 test_send_transaction_with_empty_input,
                 test_send_transaction,
+                test_send_eip1559_and_eip2930_transactions,
                 test_call_ext_transparent_call,
                 test_precompile_rng_different_per_tx,
                 test_legacy_tx_input_is_plaintext,
@@ -298,6 +303,35 @@ async fn test_send_transaction(signing: SigningMethod) {
 
     let code = provider.get_code_at(contract_address).await.unwrap();
     assert_eq!(code, ContractTestContext::get_code());
+}
+
+/// Requests that ask for a typed transparent transaction are sent as that type.
+async fn test_send_eip1559_and_eip2930_transactions(signing: SigningMethod) {
+    let anvil = Anvil::at(SANVIL_PATH).spawn();
+    let wallet = signing.wallet(1);
+    let provider = crate::SeismicProviderBuilder::new()
+        .foundry()
+        .wallet(wallet)
+        .connect_http(anvil.endpoint_url())
+        .await
+        .unwrap();
+    let transfer = || -> SeismicTransactionRequest {
+        seismic_foundry_tx_builder().with_to(Address::ZERO).with_value(U256::from(1)).into()
+    };
+
+    let mut eip1559 = transfer();
+    eip1559.inner.transaction_type = Some(2);
+    let receipt = provider.send_transaction(eip1559.into()).await.unwrap().get_receipt().await;
+    let receipt = receipt.unwrap();
+    assert!(receipt.status());
+    assert!(matches!(receipt.inner.inner, SeismicReceiptEnvelope::Eip1559(_)));
+
+    let mut eip2930 = transfer();
+    eip2930.inner.access_list = Some(Default::default());
+    let receipt = provider.send_transaction(eip2930.into()).await.unwrap().get_receipt().await;
+    let receipt = receipt.unwrap();
+    assert!(receipt.status());
+    assert!(matches!(receipt.inner.inner, SeismicReceiptEnvelope::Eip2930(_)));
 }
 
 // ========================================================================
@@ -511,7 +545,10 @@ async fn test_estimate_twin_encrypts_under_the_provider_pubkey(signing: SigningM
         SendableTx::Builder(builder) => builder.gas_limit(),
         SendableTx::Envelope(_) => None,
     };
-    assert_eq!(gas, Some(21001 + signing.signature_gas()), "expected the STOP recipient's gas");
+    // STOP uses no execution gas. For empty plaintext the filler budgets a 16-byte
+    // authentication tag at the EIP-7623 floor of 40 gas per nonzero byte.
+    let expected = 21_000 + 16 * 40 + signing.signature_gas();
+    assert_eq!(gas, Some(expected), "expected the encrypted call's gas floor");
 }
 
 async fn deploy_test_contract(
@@ -1347,4 +1384,49 @@ async fn test_private_storage_enforcement(signing: SigningMethod) {
     // readPrivateCload() — CLOAD via seismic signed read, should SUCCEED
     let value = contract.readPrivateCload().seismic().call().await.unwrap();
     assert_eq!(value, U256::from(99), "readPrivateCload should return 99");
+}
+
+/// Entry-point regression for authenticated estimates and empty signed reads. Run against a fresh
+/// PQ dev node with its test mnemonic allocation.
+#[tokio::test]
+#[ignore = "requires a local PQ reth dev node"]
+async fn pq_reth_authenticated_estimate_and_empty_read() {
+    let endpoint = std::env::var("SEISMIC_TEST_RPC_URL").unwrap();
+    let signer = PqSigner::from_seed(&SigningMethod::MlDsa65.dev_key(9).to_bytes().0);
+    let sender = signer.address();
+    let url: reqwest::Url = endpoint.parse().unwrap();
+    let builder = crate::SeismicProviderBuilder::new().wallet(SeismicWallet::new(signer));
+    let provider = match url.scheme() {
+        "ws" | "wss" => builder.connect_ws(url).await,
+        _ => builder.connect_http(url).await,
+    }
+    .unwrap();
+
+    // The constructor requires nonzero value. Its runtime returns CALLER for empty calldata.
+    let mut deploy = SeismicTransactionRequest::default();
+    deploy.inner.to = Some(TxKind::Create);
+    deploy.inner.value = Some(U256::from(1));
+    // A partially priced EIP-1559 request must retain its fee cap while filling the tip.
+    deploy.inner.max_fee_per_gas = Some(2_000_000_000);
+    deploy.inner.input =
+        Bytes::from_static(&hex!("3415601157600760155f3960075ff300005b5f5ffd335f5260205ff3"))
+            .into();
+    let receipt = provider.send_transaction(deploy).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    let contract = receipt.contract_address.unwrap();
+    let call = SeismicTransactionRequest::default().to(contract).with_signed_read();
+    let response = provider.seismic_call_raw(SendableTx::Builder(call)).await.unwrap();
+    assert_eq!(response.as_ref(), sender.into_word().as_slice());
+
+    // Seismic carries EIP-2930 lists on the wire and ignores them for charging and warming.
+    let mut transfer = SeismicTransactionRequest::default().to(sender);
+    transfer.inner.gas_price = Some(2_000_000_000);
+    transfer.inner.access_list =
+        Some(alloy_rpc_types_eth::AccessList(vec![alloy_rpc_types_eth::AccessListItem {
+            address: sender,
+            storage_keys: vec![B256::ZERO],
+        }]));
+    let receipt = provider.send_transaction(transfer).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.gas_used, 21_000 + ML_DSA_65_SIGNATURE_GAS);
 }

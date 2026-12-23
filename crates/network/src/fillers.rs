@@ -532,3 +532,7 @@ where
         Ok(tx)
     }
 }
+
+#[cfg(test)]
+#[path = "fillers_tests.rs"]
+mod tests;
