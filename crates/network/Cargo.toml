@@ -45,6 +45,7 @@ futures.workspace = true
 serde.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
+zeroize = "1"
 
 [features]
 std = [

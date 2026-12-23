@@ -6,15 +6,14 @@ use alloy_consensus::{
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_primitives::{
-    aliases::U96, hex, keccak256, Address, Bytes, ChainId, Signature, TxKind, B256, U256,
+    aliases::U96, keccak256, Address, Bytes, ChainId, Signature, TxKind, B256, U256,
 };
 use alloy_rlp::{BufMut, Decodable, Encodable};
 use alloy_serde::WithOtherFields;
 use core::mem;
 use rand::RngCore;
 use seismic_crypto::{
-    ecdh_decrypt_aead, ecdh_encrypt_aead,
-    secp256k1::{constants, Keypair, PublicKey, Secp256k1, SecretKey},
+    pq::{Kem, SharedSecret, TxDecapsulationKey, TxKem},
     AesKeyDomain, Nonce, AESGCM_NONCE_SIZE,
 };
 use thiserror::Error;
@@ -23,8 +22,6 @@ use crate::{transaction::metadata::TxSeismicMetadata, GasPayment};
 
 #[cfg(feature = "serde")]
 use crate::transaction::eip712::{Eip712Error, Eip712Result, TypedDataRequest};
-#[cfg(feature = "serde")]
-use crate::transaction::tx_serde::pubkey_with_prefix_deserialize;
 
 /// Wire format version for signed-read response encryption.
 ///
@@ -76,7 +73,7 @@ pub trait InputDecryptionElements: Clone {
     /// Errors if the decryption fails, etc.
     fn plaintext_copy(
         &self,
-        decryption_key: &SecretKey,
+        decryption_key: &TxDecapsulationKey,
         sender: Address,
     ) -> Result<Self, InputDecryptionElementsError> {
         let mut tx = self.clone();
@@ -155,16 +152,14 @@ where
 }
 
 /// Contains Seismic-specific encryption and message fields
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct TxSeismicElements {
-    /// The public key we will decrypt to
-    #[cfg_attr(
-        feature = "serde",
-        serde(alias = "encryptionPubkey", deserialize_with = "pubkey_with_prefix_deserialize")
-    )]
-    pub encryption_pubkey: PublicKey,
+    /// The KEM ciphertext the client encapsulated to the network's tx-io key. Decapsulating it
+    /// yields the secret that keys both the calldata and the signed-read response.
+    #[cfg_attr(feature = "serde", serde(alias = "encapsulatedKey"))]
+    pub encapsulated_key: Bytes,
 
     /// The nonce for the transaction
     #[cfg_attr(feature = "serde", serde(alias = "encryptionNonce"))]
@@ -192,9 +187,12 @@ pub struct TxSeismicElements {
 }
 
 impl TxSeismicElements {
-    /// Create a new TxSeismicElements with a random encryption keypair
-    pub fn with_encryption_pubkey(mut self, encryption_pubkey: PublicKey) -> Self {
-        self.encryption_pubkey = encryption_pubkey;
+    /// Ciphertext width in the active chain format.
+    pub const ENCAPSULATED_KEY_LEN: usize = TxKem::CIPHERTEXT_LEN;
+
+    /// Set the KEM ciphertext, as returned by [`Self::encapsulate`]
+    pub fn with_encapsulated_key(mut self, encapsulated_key: Bytes) -> Self {
+        self.encapsulated_key = encapsulated_key;
         self
     }
 
@@ -228,10 +226,19 @@ impl TxSeismicElements {
         self
     }
 
-    /// Get a new encryption keypair
-    pub fn get_rand_encryption_keypair() -> Keypair {
-        let secp = Secp256k1::new();
-        Keypair::new(&secp, &mut rand::thread_rng())
+    /// Client-side: encapsulate a fresh secret to the network's tx-io key. Returns the
+    /// ciphertext to put in [`Self::encapsulated_key`] and the secret to encrypt and decrypt with.
+    pub fn encapsulate(network_key: &[u8]) -> Result<(Bytes, SharedSecret), anyhow::Error> {
+        let (encapsulated_key, shared_secret) = TxKem::encapsulate(network_key)?;
+        Ok((encapsulated_key.into(), shared_secret))
+    }
+
+    /// TEE-side: the secret the client encapsulated.
+    fn shared_secret(
+        &self,
+        secret_key: &TxDecapsulationKey,
+    ) -> Result<SharedSecret, anyhow::Error> {
+        TxKem::decapsulate(secret_key, &self.encapsulated_key)
     }
 
     /// Get a new encryption nonce
@@ -244,14 +251,14 @@ impl TxSeismicElements {
     }
 
     /// Convert U96 to Nonce
-    pub fn get_enclave_nonce(self) -> Nonce {
+    pub fn get_enclave_nonce(&self) -> Nonce {
         self.encryption_nonce.to_be_bytes().into()
     }
 
     /// TEE-side decryption of a client request using the request traffic key.
     pub fn decrypt_request(
         &self,
-        secret_key: &SecretKey,
+        secret_key: &TxDecapsulationKey,
         ciphertext: &Bytes,
         tx_metadata: &TxSeismicMetadata,
     ) -> Result<Vec<u8>, anyhow::Error> {
@@ -260,9 +267,7 @@ impl TxSeismicElements {
         }
 
         let aad = tx_metadata.encode_as_aad();
-        ecdh_decrypt_aead(
-            &self.encryption_pubkey,
-            secret_key,
+        self.shared_secret(secret_key)?.decrypt_aead(
             AesKeyDomain::TxRequest,
             ciphertext,
             self.get_enclave_nonce(),
@@ -272,7 +277,7 @@ impl TxSeismicElements {
 
     fn encrypt_request(
         &self,
-        secret_key: &SecretKey,
+        secret_key: &TxDecapsulationKey,
         plaintext: &Bytes,
         tx_metadata: &TxSeismicMetadata,
     ) -> Result<Bytes, anyhow::Error> {
@@ -281,9 +286,7 @@ impl TxSeismicElements {
         }
 
         let aad = tx_metadata.encode_as_aad();
-        let ciphertext = ecdh_encrypt_aead(
-            &self.encryption_pubkey,
-            secret_key,
+        let ciphertext = self.shared_secret(secret_key)?.encrypt_aead(
             AesKeyDomain::TxRequest,
             plaintext,
             self.get_enclave_nonce(),
@@ -297,15 +300,13 @@ impl TxSeismicElements {
     /// Returns `version || iv || ciphertext || tag`, with a fresh IV per call.
     pub fn encrypt_response(
         &self,
-        secret_key: &SecretKey,
+        secret_key: &TxDecapsulationKey,
         plaintext: &Bytes,
         tx_metadata: &TxSeismicMetadata,
     ) -> Result<Bytes, anyhow::Error> {
         let iv: [u8; AESGCM_NONCE_SIZE] = Self::get_rand_encryption_nonce().to_be_bytes();
         let aad = tx_metadata.encode_response_aad(RESPONSE_FORMAT_VERSION);
-        let ciphertext = ecdh_encrypt_aead(
-            &self.encryption_pubkey,
-            secret_key,
+        let ciphertext = self.shared_secret(secret_key)?.encrypt_aead(
             AesKeyDomain::TxResponse,
             plaintext,
             iv,
@@ -323,13 +324,10 @@ impl TxSeismicElements {
     pub fn client_encrypt(
         &self,
         plaintext: &Bytes,
-        network_pk: &PublicKey,
-        client_sk: &SecretKey,
+        shared_secret: &SharedSecret,
         tx_metadata: &TxSeismicMetadata,
     ) -> Result<Bytes, anyhow::Error> {
-        Ok(Bytes::from(ecdh_encrypt_aead(
-            network_pk,
-            client_sk,
+        Ok(Bytes::from(shared_secret.encrypt_aead(
             AesKeyDomain::TxRequest,
             plaintext,
             self.get_enclave_nonce(),
@@ -343,8 +341,7 @@ impl TxSeismicElements {
     pub fn client_decrypt(
         &self,
         ciphertext: &Bytes,
-        network_pk: &PublicKey,
-        client_sk: &SecretKey,
+        shared_secret: &SharedSecret,
         tx_metadata: &TxSeismicMetadata,
     ) -> Result<Bytes, anyhow::Error> {
         if ciphertext.len() < MIN_RESPONSE_LEN {
@@ -367,25 +364,14 @@ impl TxSeismicElements {
         let iv: [u8; AESGCM_NONCE_SIZE] = iv.try_into()?;
         let aad = tx_metadata.encode_response_aad(version);
 
-        Ok(Bytes::from(ecdh_decrypt_aead(
-            network_pk,
-            client_sk,
-            AesKeyDomain::TxResponse,
-            body,
-            iv,
-            &aad,
-        )?))
+        Ok(Bytes::from(shared_secret.decrypt_aead(AesKeyDomain::TxResponse, body, iv, &aad)?))
     }
 }
 
 impl Default for TxSeismicElements {
     fn default() -> Self {
         Self {
-            encryption_pubkey: PublicKey::from_slice(
-                &hex::decode("02d211b6b0a191b9469bb3674e9c609f453d3801c3e3fd7e0bb00c6cc1e1d941df")
-                    .unwrap(),
-            )
-            .unwrap(),
+            encapsulated_key: vec![0u8; TxKem::CIPHERTEXT_LEN].into(),
             encryption_nonce: U96::ZERO,
             message_version: 0,
             recent_block_hash: B256::ZERO,
@@ -412,7 +398,7 @@ impl<'a> arbitrary::Arbitrary<'a> for TxSeismicElements {
 
 impl Encodable for TxSeismicElements {
     fn encode(&self, out: &mut dyn BufMut) {
-        self.encryption_pubkey.serialize().encode(out);
+        self.encapsulated_key.encode(out);
         self.encryption_nonce.encode(out);
         self.message_version.encode(out);
         self.recent_block_hash.encode(out);
@@ -421,7 +407,7 @@ impl Encodable for TxSeismicElements {
     }
 
     fn length(&self) -> usize {
-        self.encryption_pubkey.serialize().length() +
+        self.encapsulated_key.length() +
             self.encryption_nonce.length() +
             self.message_version.length() +
             self.recent_block_hash.length() +
@@ -432,10 +418,12 @@ impl Encodable for TxSeismicElements {
 
 impl Decodable for TxSeismicElements {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let pubkey_bytes: [u8; constants::PUBLIC_KEY_SIZE] = Decodable::decode(buf)?;
+        let encapsulated_key = Bytes::decode(buf)?;
+        if encapsulated_key.len() != TxKem::CIPHERTEXT_LEN {
+            return Err(alloy_rlp::Error::Custom("invalid encapsulated key length"));
+        }
         Ok(Self {
-            encryption_pubkey: PublicKey::from_slice(&pubkey_bytes)
-                .map_err(|_| alloy_rlp::Error::Custom("invalid public key"))?,
+            encapsulated_key,
             encryption_nonce: Decodable::decode(buf)?,
             message_version: Decodable::decode(buf)?,
             recent_block_hash: Decodable::decode(buf)?,
@@ -557,7 +545,7 @@ impl TxSeismic {
         self.to.size() + // to
         mem::size_of::<U256>() + // value
         self.input.len() + // input
-        constants::PUBLIC_KEY_SIZE + // encryption public key (33 bytes)
+        self.seismic_elements.encapsulated_key.len() + // encapsulated key
         mem::size_of::<U96>() + // encryption nonce (12 bytes)
         mem::size_of::<u8>() + // message_version
         mem::size_of::<B256>() + // recent_block_hash
@@ -598,9 +586,8 @@ impl TxSeismic {
                   { "name": "to", "type": "address" },
                   { "name": "isCreate", "type": "bool" },
                   { "name": "value", "type": "uint256" },
-                  // compressed secp256k1 public key (33 bytes)
                   { "name": "input", "type": "bytes" },
-                  { "name": "encryptionPubkey", "type": "bytes" },
+                  { "name": "encapsulatedKey", "type": "bytes" },
                   { "name": "encryptionNonce", "type": "uint96" },
                   { "name": "messageVersion", "type": "uint8" },
                   { "name": "recentBlockHash", "type": "bytes32" },
@@ -638,7 +625,7 @@ impl TxSeismic {
                 "isCreate": self.to.is_create(),
                 "value": self.value.to_string(),
                 "input": self.input.to_string(),
-                "encryptionPubkey": self.seismic_elements.encryption_pubkey.to_string(),
+                "encapsulatedKey": self.seismic_elements.encapsulated_key.to_string(),
                 "encryptionNonce": self.seismic_elements.encryption_nonce.to_string(),
                 "messageVersion": self.seismic_elements.message_version.to_string(),
                 "recentBlockHash": self.seismic_elements.recent_block_hash.to_string(),
@@ -655,6 +642,11 @@ impl TxSeismic {
     #[cfg(feature = "serde")]
     /// Decodes a [`TypedData`] into a [`TxSeismic`].
     pub fn eip712_decode(typed_data: &TypedData) -> Eip712Result<Self> {
+        if !typed_data.message.get("encapsulatedKey").and_then(|v| v.as_str()).is_some_and(|key| {
+            key.strip_prefix("0x").is_some_and(|hex| hex.len() == 2 * TxKem::CIPHERTEXT_LEN)
+        }) {
+            return Err(Eip712Error::DecodeError("Invalid encapsulatedKey width".into()));
+        }
         // Extract the `message` field from TypedData (JSON format)
         let mut message = serde_json::to_value(&typed_data.message)
             .map_err(|_| Eip712Error::DecodeError("Failed to serialize message".to_string()))?;
@@ -719,6 +711,24 @@ impl TxSeismic {
                 "Noncanonical TxSeismic signing schema".to_string(),
             ));
         }
+        if typed_data.domain != canonical.domain {
+            return Err(Eip712Error::DecodeError("Noncanonical TxSeismic signing domain".into()));
+        }
+        // Serde accepts quantity aliases. Compare EIP-712 digests when the JSON differs so
+        // equivalent numeric encodings work, but e.g. an absent commitment cannot be replaced.
+        if typed_data.message != canonical.message {
+            let supplied = typed_data
+                .eip712_signing_hash()
+                .map_err(|e| Eip712Error::DecodeError(e.to_string()))?;
+            let expected = canonical
+                .eip712_signing_hash()
+                .map_err(|e| Eip712Error::DecodeError(e.to_string()))?;
+            if supplied != expected {
+                return Err(Eip712Error::DecodeError(
+                    "Typed message differs from reconstructed transaction".into(),
+                ));
+            }
+        }
         Ok(tx)
     }
 
@@ -779,7 +789,7 @@ impl TxSeismic {
         TxSeismicMetadata {
             sender,
             legacy_fields: self.legacy_fields(),
-            seismic_elements: self.seismic_elements,
+            seismic_elements: self.seismic_elements.clone(),
         }
     }
 
@@ -787,7 +797,7 @@ impl TxSeismic {
     /// This is the main method for encrypting transaction calldata
     pub fn encrypt_input_aead(
         &self,
-        secret_key: &SecretKey,
+        secret_key: &TxDecapsulationKey,
         plaintext: &Bytes,
         sender: Address,
     ) -> Result<Bytes, anyhow::Error> {
@@ -799,7 +809,7 @@ impl TxSeismic {
     /// This is the main method for decrypting transaction calldata
     pub fn decrypt_input_aead(
         &self,
-        secret_key: &SecretKey,
+        secret_key: &TxDecapsulationKey,
         ciphertext: &Bytes,
         sender: Address,
     ) -> Result<Vec<u8>, anyhow::Error> {
@@ -985,7 +995,7 @@ impl Transaction for TxSeismic {
 
 impl InputDecryptionElements for TxSeismic {
     fn get_decryption_elements(&self) -> Result<TxSeismicElements, InputDecryptionElementsError> {
-        Ok(self.seismic_elements)
+        Ok(self.seismic_elements.clone())
     }
 
     fn get_input(&self) -> Result<Bytes, InputDecryptionElementsError> {
@@ -1036,11 +1046,6 @@ impl SignableTransaction<Signature> for TxSeismic {
         } else {
             self.length() + 1
         }
-    }
-
-    fn into_signed(self, signature: Signature) -> Signed<Self> {
-        let tx_hash = self.tx_hash(&signature);
-        Signed::new_unchecked(self, signature, tx_hash)
     }
 
     fn signature_hash(&self) -> B256 {
@@ -1153,7 +1158,7 @@ pub(super) mod serde_bincode_compat {
                 gas_payment: value.gas_payment,
                 to: value.to,
                 value: value.value,
-                seismic_elements: value.seismic_elements,
+                seismic_elements: value.seismic_elements.clone(),
                 input: Cow::Borrowed(&value.input),
                 authorization_list: Cow::Borrowed(&value.authorization_list),
             }
