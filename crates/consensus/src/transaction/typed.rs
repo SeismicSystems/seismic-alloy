@@ -10,6 +10,7 @@ use alloy_consensus::{
 };
 use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{bytes::BufMut, Address, Bytes, Signature, TxHash, TxKind, B256};
+use alloy_rlp::Header;
 
 /// The TypedTransaction enum represents all Ethereum transaction request types, modified for the OP
 /// Stack.
@@ -142,12 +143,12 @@ where
     /// Returns `None` if the tx is a deposit transaction.
     pub fn signature_hash(&self) -> B256 {
         match self {
-            Self::Legacy(tx) => tx.signature_hash(),
-            Self::Eip2930(tx) => tx.signature_hash(),
-            Self::Eip1559(tx) => tx.signature_hash(),
-            Self::Eip4844(tx) => tx.signature_hash(),
-            Self::Eip7702(tx) => tx.signature_hash(),
-            Self::Seismic(tx) => tx.signature_hash(),
+            Self::Legacy(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Eip2930(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Eip1559(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Eip4844(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Eip7702(tx) => SignableTransaction::<Signature>::signature_hash(tx),
+            Self::Seismic(tx) => SignableTransaction::<Signature>::signature_hash(tx),
         }
     }
 
@@ -510,6 +511,50 @@ impl RlpEcdsaEncodableTx for SeismicTypedTransaction {
         }
     }
 
+    fn rlp_header_signed(&self, signature: &Signature) -> Header {
+        match self {
+            Self::Legacy(tx) => tx.rlp_header_signed(signature),
+            Self::Eip2930(tx) => tx.rlp_header_signed(signature),
+            Self::Eip1559(tx) => tx.rlp_header_signed(signature),
+            Self::Eip4844(tx) => tx.rlp_header_signed(signature),
+            Self::Eip7702(tx) => tx.rlp_header_signed(signature),
+            Self::Seismic(tx) => tx.rlp_header_signed(signature),
+        }
+    }
+
+    fn rlp_encoded_length_with_signature(&self, signature: &Signature) -> usize {
+        match self {
+            Self::Legacy(tx) => tx.rlp_encoded_length_with_signature(signature),
+            Self::Eip2930(tx) => tx.rlp_encoded_length_with_signature(signature),
+            Self::Eip1559(tx) => tx.rlp_encoded_length_with_signature(signature),
+            Self::Eip4844(tx) => tx.rlp_encoded_length_with_signature(signature),
+            Self::Eip7702(tx) => tx.rlp_encoded_length_with_signature(signature),
+            Self::Seismic(tx) => tx.rlp_encoded_length_with_signature(signature),
+        }
+    }
+
+    fn rlp_encode_signed(&self, signature: &Signature, out: &mut dyn BufMut) {
+        match self {
+            Self::Legacy(tx) => tx.rlp_encode_signed(signature, out),
+            Self::Eip2930(tx) => tx.rlp_encode_signed(signature, out),
+            Self::Eip1559(tx) => tx.rlp_encode_signed(signature, out),
+            Self::Eip4844(tx) => tx.rlp_encode_signed(signature, out),
+            Self::Eip7702(tx) => tx.rlp_encode_signed(signature, out),
+            Self::Seismic(tx) => tx.rlp_encode_signed(signature, out),
+        }
+    }
+
+    fn eip2718_encoded_length(&self, signature: &Signature) -> usize {
+        match self {
+            Self::Legacy(tx) => tx.eip2718_encoded_length(signature),
+            Self::Eip2930(tx) => tx.eip2718_encoded_length(signature),
+            Self::Eip1559(tx) => tx.eip2718_encoded_length(signature),
+            Self::Eip4844(tx) => tx.eip2718_encoded_length(signature),
+            Self::Eip7702(tx) => tx.eip2718_encoded_length(signature),
+            Self::Seismic(tx) => tx.eip2718_encoded_length(signature),
+        }
+    }
+
     fn eip2718_encode_with_type(&self, signature: &Signature, _ty: u8, out: &mut dyn BufMut) {
         match self {
             Self::Legacy(tx) => tx.eip2718_encode_with_type(signature, tx.ty(), out),
@@ -529,6 +574,28 @@ impl RlpEcdsaEncodableTx for SeismicTypedTransaction {
             Self::Eip4844(tx) => tx.eip2718_encode(signature, out),
             Self::Eip7702(tx) => tx.eip2718_encode(signature, out),
             Self::Seismic(tx) => tx.eip2718_encode(signature, out),
+        }
+    }
+
+    fn network_header(&self, signature: &Signature) -> Header {
+        match self {
+            Self::Legacy(tx) => tx.network_header(signature),
+            Self::Eip2930(tx) => tx.network_header(signature),
+            Self::Eip1559(tx) => tx.network_header(signature),
+            Self::Eip4844(tx) => tx.network_header(signature),
+            Self::Eip7702(tx) => tx.network_header(signature),
+            Self::Seismic(tx) => tx.network_header(signature),
+        }
+    }
+
+    fn network_encoded_length(&self, signature: &Signature) -> usize {
+        match self {
+            Self::Legacy(tx) => tx.network_encoded_length(signature),
+            Self::Eip2930(tx) => tx.network_encoded_length(signature),
+            Self::Eip1559(tx) => tx.network_encoded_length(signature),
+            Self::Eip4844(tx) => tx.network_encoded_length(signature),
+            Self::Eip7702(tx) => tx.network_encoded_length(signature),
+            Self::Seismic(tx) => tx.network_encoded_length(signature),
         }
     }
 
