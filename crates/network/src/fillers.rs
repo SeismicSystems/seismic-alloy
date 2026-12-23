@@ -191,14 +191,16 @@ where
             return FillerControlFlow::Ready;
         }
         if self.wallet.is_some() {
+            let request: &SeismicTransactionRequest = tx.as_ref();
             // With wallet: gas estimation is deferred to fill() where we can sign.
-            if tx.gas_price().is_some() && tx.gas_limit().is_some() {
-                return FillerControlFlow::Finished;
-            }
-            if tx.max_fee_per_gas().is_some() &&
-                tx.max_priority_fee_per_gas().is_some() &&
-                tx.gas_limit().is_some()
-            {
+            let fees_ready = if uses_eip1559_fees(request) {
+                tx.max_fee_per_gas().is_some() &&
+                    tx.max_priority_fee_per_gas().is_some() &&
+                    tx.gas_price().is_none()
+            } else {
+                tx.gas_price().is_some()
+            };
+            if tx.gas_limit().is_some() && fees_ready {
                 return FillerControlFlow::Finished;
             }
             FillerControlFlow::Ready
@@ -258,15 +260,7 @@ where
                 }),
             )
         };
-        let fees = if !request.is_seismic() &&
-            (matches!(
-                request.preferred_type(),
-                seismic_alloy_consensus::SeismicTxType::Eip4844 |
-                    seismic_alloy_consensus::SeismicTxType::Eip7702
-            ) || matches!(request.inner.transaction_type, Some(2..=4)) ||
-                tx.max_fee_per_gas().is_some() ||
-                tx.max_priority_fee_per_gas().is_some())
-        {
+        let fees = if uses_eip1559_fees(request) {
             let estimate = match (tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()) {
                 (Some(max_fee_per_gas), Some(max_priority_fee_per_gas)) => {
                     Eip1559Estimation { max_fee_per_gas, max_priority_fee_per_gas }
@@ -304,6 +298,9 @@ where
             if needs_access_list::<N>(self.wallet.as_ref(), builder) {
                 builder.as_mut().inner.access_list = Some(Default::default());
             }
+            if matches!(fees, GasFillable::Eip1559 { .. }) {
+                builder.as_mut().inner.gas_price = None;
+            }
         }
 
         if let Some(pending) = pending {
@@ -318,6 +315,21 @@ where
         }
         GasFiller::fill(&self.inner, fees, tx).await
     }
+}
+
+/// Whether `request` builds with EIP-1559 dynamic fees (`max_fee_per_gas` and
+/// `max_priority_fee_per_gas`) rather than legacy `gas_price`.
+fn uses_eip1559_fees(request: &SeismicTransactionRequest) -> bool {
+    if request.is_seismic() || matches!(request.inner.transaction_type, Some(0 | 1)) {
+        return false;
+    }
+    matches!(
+        request.preferred_type(),
+        seismic_alloy_consensus::SeismicTxType::Eip4844 |
+            seismic_alloy_consensus::SeismicTxType::Eip7702
+    ) || matches!(request.inner.transaction_type, Some(2..=4)) ||
+        request.inner.max_fee_per_gas.is_some() ||
+        request.inner.max_priority_fee_per_gas.is_some()
 }
 
 /// Default number of blocks to add to current block for transaction expiration
