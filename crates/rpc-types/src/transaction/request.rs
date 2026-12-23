@@ -571,6 +571,33 @@ where
     }
 }
 
+impl<Eip4844> From<alloy_consensus::transaction::Recovered<SeismicTxEnvelope<Eip4844>>>
+    for SeismicTransactionRequest
+where
+    Eip4844: RlpEcdsaEncodableTx
+        + RlpEcdsaDecodableTx
+        + Clone
+        + serde::de::DeserializeOwned
+        + serde::Serialize
+        + SignableTransaction<Signature>
+        + Into<SeismicTransactionRequest>,
+{
+    /// Convert an already-verified recovered envelope without re-running signature verification.
+    fn from(value: alloy_consensus::transaction::Recovered<SeismicTxEnvelope<Eip4844>>) -> Self {
+        let (envelope, signer) = value.into_parts();
+        let mut req: Self = match envelope {
+            SeismicTxEnvelope::Legacy(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip1559(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip2930(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip4844(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Eip7702(tx) => tx.strip_signature().into(),
+            SeismicTxEnvelope::Seismic(tx) => tx.strip_signature().into(),
+        };
+        req.inner.from = Some(signer);
+        req
+    }
+}
+
 impl<T: Into<SeismicTransactionRequest>> From<EthereumTxEnvelope<T>> for SeismicTransactionRequest {
     fn from(value: EthereumTxEnvelope<T>) -> Self {
         value.into()
