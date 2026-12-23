@@ -130,7 +130,6 @@ impl SeismicNetwork for SeismicReth {
     fn extract_seismic_metadata(
         envelope: &Self::TxEnvelope,
     ) -> Option<seismic_alloy_consensus::TxSeismicMetadata> {
-        use alloy_consensus::transaction::SignableTransaction;
         use alloy_primitives::Address;
         use seismic_alloy_consensus::{SeismicTxEnvelope, TxLegacyFields, TxSeismicMetadata};
 
@@ -231,7 +230,6 @@ impl SeismicNetwork for SeismicFoundry {
         envelope: &Self::TxEnvelope,
     ) -> Option<seismic_alloy_consensus::TxSeismicMetadata> {
         use crate::foundry::envelope::SeismicFoundryTxEnvelope;
-        use alloy_consensus::transaction::SignableTransaction;
         use alloy_primitives::Address;
         use seismic_alloy_consensus::{TxLegacyFields, TxSeismicMetadata};
 
