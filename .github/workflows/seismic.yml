@@ -78,11 +78,18 @@ jobs:
           shared-key: "integration-test-${{ matrix.sanvil-channel }}-cache"
       # The provider tests start `sanvil`, so install the selected sfoundry release channel and
       # add it to PATH.
+      - name: Resolve stable sfoundry with authenticated GitHub API access
+        if: matrix.sanvil-channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/SeismicSystems/seismic-foundry/releases/latest --jq .tag_name)
+          echo "SFOUNDRY_TAG=$tag" >> "$GITHUB_ENV"
       - name: Install sfoundry (${{ matrix.sanvil-channel }})
         run: |
           curl -L https://raw.githubusercontent.com/SeismicSystems/seismic-foundry/seismic/foundryup/install | bash
           SEISMIC_BIN="${XDG_CONFIG_HOME:-$HOME}/.seismic/bin"
-          "$SEISMIC_BIN/sfoundryup" --install "${{ matrix.sanvil-channel }}"
+          "$SEISMIC_BIN/sfoundryup" --install "${SFOUNDRY_TAG:-${{ matrix.sanvil-channel }}}"
           echo "$SEISMIC_BIN" >> $GITHUB_PATH
       - name: cargo test (provider integration against ${{ matrix.sanvil-channel }} sanvil)
         run: cargo test -p seismic-alloy-provider
