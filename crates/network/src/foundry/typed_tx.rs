@@ -1,6 +1,6 @@
 //! Seismic Foundry typed transaction, meant to mimic AnyTypedTransaction
 use alloy_consensus::TypedTransaction;
-use alloy_network::{AnyTypedTransaction, UnknownTypedTransaction};
+use alloy_network::UnknownTypedTransaction;
 use seismic_alloy_consensus::{SeismicTypedTransaction, TxSeismic};
 
 use crate::foundry::envelope::SeismicFoundryTxEnvelope;
@@ -34,15 +34,9 @@ impl From<SeismicTypedTransaction> for SeismicFoundryTypedTransaction {
 
 impl From<SeismicFoundryTxEnvelope> for SeismicFoundryTypedTransaction {
     fn from(envelope: SeismicFoundryTxEnvelope) -> Self {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = envelope {
-            SeismicTypedTransaction::from(tx).into()
-        } else {
-            let any_typed: AnyTypedTransaction =
-                envelope.to_any_tx_envelope().expect("non-Seismic variant").into();
-            match any_typed {
-                AnyTypedTransaction::Ethereum(tx) => Self::Ethereum(tx),
-                AnyTypedTransaction::Unknown(tx) => Self::Unknown(tx),
-            }
+        match envelope {
+            SeismicFoundryTxEnvelope::Seismic(tx) => SeismicTypedTransaction::from(tx).into(),
+            SeismicFoundryTxEnvelope::Unknown(tx) => Self::Unknown(tx.inner),
         }
     }
 }

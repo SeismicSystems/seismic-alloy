@@ -228,16 +228,23 @@ impl TransactionBuilder<SeismicFoundry> for SeismicTransactionRequest {
     }
 
     fn build_unsigned(self) -> BuildResult<SeismicFoundryTypedTransaction, SeismicFoundry> {
-        if let Err((tx_type, missing)) = self.missing_keys() {
-            let tx_type = AnyTxType(tx_type as u8);
-            return Err(TransactionBuilderError::InvalidTransactionRequest(tx_type, missing)
-                .into_unbuilt(WithOtherFields::new(SeismicTransactionRequest {
-                    inner: self.inner,
-                    seismic_elements: self.seismic_elements,
-                    gas_payment: self.gas_payment,
-                })));
-        }
-        Ok(self.build_typed_tx().expect("checked by missing_keys").into())
+        let tx_type = match self.missing_keys() {
+            Ok(ty) => AnyTxType(ty as u8),
+            Err((ty, missing)) => {
+                return Err(TransactionBuilderError::InvalidTransactionRequest(
+                    AnyTxType(ty as u8),
+                    missing,
+                )
+                .into_unbuilt(WithOtherFields::new(self)))
+            }
+        };
+        self.build_typed_tx().map(Into::into).map_err(|request| {
+            TransactionBuilderError::InvalidTransactionRequest(
+                tx_type,
+                vec!["valid transaction fields"],
+            )
+            .into_unbuilt(WithOtherFields::new(request))
+        })
     }
 
     async fn build<W: NetworkWallet<SeismicFoundry>>(
