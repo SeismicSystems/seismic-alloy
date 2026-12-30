@@ -1395,7 +1395,7 @@ async fn test_private_storage_enforcement(signing: SigningMethod) {
 #[ignore = "requires a local PQ reth dev node"]
 async fn pq_reth_authenticated_estimate_and_empty_read() {
     let endpoint = std::env::var("SEISMIC_TEST_RPC_URL").unwrap();
-    let signer = PqSigner::from_seed(&SigningMethod::MlDsa65.dev_key(9).to_bytes().0);
+    let signer = PqSigner::from_seed(&SigningMethod::MlDsa65.dev_key(9).to_bytes().0).unwrap();
     let sender = signer.address();
     let url: reqwest::Url = endpoint.parse().unwrap();
     let builder = crate::SeismicProviderBuilder::new().wallet(SeismicWallet::new(signer));

@@ -63,7 +63,8 @@ fn tx_type(request: &SeismicTransactionRequest) -> u8 {
 async fn estimates_use_the_plaintext_of_an_already_sealed_request() {
     let signer = PrivateKeySigner::random();
     let sender = signer.address();
-    let encryption = CalldataEncryption::for_tee_pubkey(TxIoKeypair::well_known().public_key());
+    let encryption =
+        CalldataEncryption::for_tee_pubkey(TxIoKeypair::well_known().unwrap().public_key());
     let (key, secret) = encryption.keys().unwrap();
     let mut request =
         SeismicTransactionRequest::default().to(sender).from(sender).nonce(0).seismic();
@@ -158,7 +159,7 @@ fn shielded_write_is_not_estimated_without_calldata_encryption() {
 fn transparent_write_is_estimated_through_a_twin_with_calldata_encryption() {
     let fees = GasFillable::Legacy { gas_limit: 30_000_000, gas_price: 1 };
     let (filled, asked) = estimated(
-        CalldataEncryption::for_tee_pubkey(TxIoKeypair::well_known().public_key()),
+        CalldataEncryption::for_tee_pubkey(TxIoKeypair::well_known().unwrap().public_key()),
         SeismicTransactionRequest::default().to(Address::ZERO),
         fees,
     );
@@ -206,7 +207,7 @@ fn pq_plain_requests_promote_legacy_to_eip2930() {
     // Priced by the filler with a PQ wallet -> promoted to EIP-2930 (type 1).
     assert_eq!(
         filled_tx_type::<SeismicReth>(
-            SeismicWallet::new(PqSigner::from_seed(&[1; 32])),
+            SeismicWallet::new(PqSigner::from_seed(&[1; 32]).unwrap()),
             request(),
             legacy_fees(),
         ),
@@ -214,7 +215,7 @@ fn pq_plain_requests_promote_legacy_to_eip2930() {
     );
     assert_eq!(
         filled_tx_type::<SeismicFoundry>(
-            SeismicWallet::new(PqSigner::from_seed(&[1; 32])),
+            SeismicWallet::new(PqSigner::from_seed(&[1; 32]).unwrap()),
             request(),
             legacy_fees(),
         ),
@@ -227,7 +228,7 @@ fn pq_plain_requests_promote_legacy_to_eip2930() {
     priced.inner.gas = Some(100_000);
     assert_eq!(
         filled_tx_type::<SeismicReth>(
-            SeismicWallet::new(PqSigner::from_seed(&[1; 32])),
+            SeismicWallet::new(PqSigner::from_seed(&[1; 32]).unwrap()),
             priced,
             legacy_fees(),
         ),
