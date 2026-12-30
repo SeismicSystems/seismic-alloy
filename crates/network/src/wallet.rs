@@ -139,9 +139,9 @@ where
         }
     }
 
-    /// Get the default signer.
-    pub fn default_signer(&self) -> Arc<dyn SeismicTxSigner> {
-        self.signers.get(&self.default).cloned().expect("invalid signer")
+    /// Returns the default signer, or `None` if none has been registered.
+    pub fn default_signer(&self) -> Option<Arc<dyn SeismicTxSigner>> {
+        self.signer_by_address(self.default)
     }
 
     /// Get the signer for the given address.

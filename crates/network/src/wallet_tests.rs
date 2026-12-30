@@ -9,6 +9,14 @@ use alloy_primitives::U256;
 use alloy_signer_local::PrivateKeySigner;
 use seismic_alloy_consensus::{SeismicTypedTransaction, TxSeismic, TxSeismicElements};
 
+#[test]
+fn default_signer_is_optional_until_registered() {
+    let mut wallet = SeismicWallet::<SeismicReth>::default();
+    assert!(wallet.default_signer().is_none());
+    wallet.register_default_signer(pq_signer());
+    assert!(wallet.default_signer().unwrap().is_pq());
+}
+
 fn pq_signer() -> PqSigner {
     PqSigner::from_seed(&[7u8; 32]).unwrap()
 }
