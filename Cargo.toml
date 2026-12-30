@@ -157,7 +157,7 @@ k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 [patch.crates-io]
 # seismic-crypto
-seismic-crypto = { git = "https://github.com/SeismicSystems/enclave.git", rev = "9e5ecd0b0ca9985a8a937e40d4d3ad9f504d2a56" }
+seismic-crypto = { git = "https://github.com/SeismicSystems/enclave.git", rev = "4b7a46d00073383b10851aa7739d79d0cdc85cec" }
 
 # seismic-alloy-core
 alloy-dyn-abi = { git = "https://github.com/SeismicSystems/seismic-alloy-core.git", rev = "994f7b3fbc4582c2e06a00d03c7f3fe476b1b7c7" }
@@ -172,5 +172,5 @@ alloy-sol-type-parser = { git = "https://github.com/SeismicSystems/seismic-alloy
 alloy-trie = { git = "https://github.com/SeismicSystems/seismic-trie.git", rev = "2787e2265d492fa8eaee00424585b8f7e522178f" }
 
 # revm
-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "4081c957f6d68098cbcf3888b3f1aaa7fbc38252" }
-seismic-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "4081c957f6d68098cbcf3888b3f1aaa7fbc38252" }
+revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "1788289ebfa5fbb0387f2720dafa21abce93e7cf" }
+seismic-revm = { git = "https://github.com/SeismicSystems/seismic-revm.git", rev = "1788289ebfa5fbb0387f2720dafa21abce93e7cf" }

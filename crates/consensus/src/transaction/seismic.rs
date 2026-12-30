@@ -238,7 +238,7 @@ impl TxSeismicElements {
         &self,
         secret_key: &TxDecapsulationKey,
     ) -> Result<SharedSecret, anyhow::Error> {
-        TxKem::decapsulate(secret_key, &self.encapsulated_key)
+        Ok(TxKem::decapsulate(secret_key, &self.encapsulated_key)?)
     }
 
     /// Get a new encryption nonce
@@ -267,12 +267,12 @@ impl TxSeismicElements {
         }
 
         let aad = tx_metadata.encode_as_aad();
-        self.shared_secret(secret_key)?.decrypt_aead(
+        Ok(self.shared_secret(secret_key)?.decrypt_aead(
             AesKeyDomain::TxRequest,
             ciphertext,
             self.get_enclave_nonce(),
             &aad,
-        )
+        )?)
     }
 
     fn encrypt_request(
