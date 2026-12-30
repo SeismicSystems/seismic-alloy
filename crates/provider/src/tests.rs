@@ -474,7 +474,7 @@ sol! {
 async fn test_estimate_twin_encrypts_under_the_provider_pubkey(signing: SigningMethod) {
     let anvil = test_anvil().spawn();
     let wallet = signing.wallet(0);
-    let sender = wallet.default_signer().address();
+    let sender = wallet.default_signer().unwrap().address();
     let provider = crate::SeismicProviderBuilder::new()
         .foundry()
         .wallet(wallet.clone())
