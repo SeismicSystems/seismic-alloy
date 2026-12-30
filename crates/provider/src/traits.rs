@@ -23,7 +23,6 @@ use seismic_alloy_network::{
     foundry::SeismicFoundry, seismic_network::SeismicNetwork, SeismicReth,
 };
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
-use seismic_crypto::secp256k1::PublicKey;
 
 // ============================================================================
 // SeismicProviderExt — base trait for all Seismic providers
@@ -87,7 +86,7 @@ where
     }
 
     /// Get the PublicKey of the enclave.
-    async fn get_tee_pubkey(&self) -> TransportResult<PublicKey> {
+    async fn get_tee_pubkey(&self) -> TransportResult<Bytes> {
         seismic_alloy_network::fetch_tee_pubkey(self).await
     }
 }

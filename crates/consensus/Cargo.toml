@@ -34,7 +34,6 @@ alloy-tx-macros.workspace = true
 
 # k256
 k256 = { workspace = true, features = ["ecdsa"]}
-secp256k1.workspace = true
 
 # kzg
 c-kzg = { workspace = true, features = ["serde"], optional = true }
@@ -62,6 +61,7 @@ thiserror.workspace = true
 
 
 [dev-dependencies]
+seismic-crypto = { workspace = true, features = ["dev-keys"] }
 rand.workspace = true
 bincode.workspace = true
 serde_json.workspace = true
