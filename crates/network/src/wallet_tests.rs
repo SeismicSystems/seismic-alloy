@@ -10,7 +10,7 @@ use alloy_signer_local::PrivateKeySigner;
 use seismic_alloy_consensus::{SeismicTypedTransaction, TxSeismic, TxSeismicElements};
 
 fn pq_signer() -> PqSigner {
-    PqSigner::from_seed(&[7u8; 32])
+    PqSigner::from_seed(&[7u8; 32]).unwrap()
 }
 
 fn ecdsa_signer() -> EcdsaSigner<PrivateKeySigner> {

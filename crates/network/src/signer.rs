@@ -28,10 +28,10 @@ pub struct PqSigner {
 
 impl PqSigner {
     /// Derive the signer from a 32-byte seed. Same seed, same signer.
-    pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let signing_key = MlDsa65::signing_key_from_seed(seed);
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, seismic_crypto::CryptoError> {
+        let signing_key = MlDsa65::signing_key_from_seed(seed)?;
         let address = address_from_public_key(&MlDsa65::public_key(&signing_key));
-        Self { signing_key, address }
+        Ok(Self { signing_key, address })
     }
 
     /// The address of this signer's public key.
@@ -40,7 +40,7 @@ impl PqSigner {
     }
 
     /// Signs `hash` with this signer's ML-DSA-65 key.
-    pub fn sign_hash(&self, hash: &B256) -> PqSignature {
+    pub fn sign_hash(&self, hash: &B256) -> Result<PqSignature, seismic_crypto::CryptoError> {
         PqSignature::sign(&self.signing_key, hash)
     }
 }
@@ -90,7 +90,9 @@ impl TxSigner<SeismicSignature> for PqSigner {
         tx: &mut dyn SignableTransaction<SeismicSignature>,
     ) -> alloy_signer::Result<SeismicSignature> {
         validate_pq_signable(tx)?;
-        Ok(SeismicSignature::MlDsa65(self.sign_hash(&tx.signature_hash())))
+        self.sign_hash(&tx.signature_hash())
+            .map(SeismicSignature::MlDsa65)
+            .map_err(alloy_signer::Error::other)
     }
 }
 
