@@ -835,7 +835,7 @@ mod tests {
             .seismic();
         req.inner.chain_id = Some(1);
 
-        let keypair = seismic_crypto::pq::TxIoKeypair::well_known();
+        let keypair = seismic_crypto::pq::TxIoKeypair::well_known().unwrap();
         let result = req.to_transaction_request(keypair.secret_key());
         assert!(result.is_err(), "to_transaction_request should return Err when input is missing");
     }

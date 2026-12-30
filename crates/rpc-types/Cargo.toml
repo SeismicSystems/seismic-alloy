@@ -37,6 +37,7 @@ arbitrary = { workspace = true, features = ["derive"], optional = true }
 derive_more = { workspace = true, features = ["from", "as_ref"] }
 
 [dev-dependencies]
+seismic-crypto = { workspace = true, features = ["dev-keys"] }
 rand.workspace = true
 arbitrary = { workspace = true, features = ["derive"] }
 alloy-consensus = { workspace = true, features = ["arbitrary"] }
