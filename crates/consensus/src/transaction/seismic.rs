@@ -1722,7 +1722,7 @@ mod tests {
 
     fn response_fixture() -> (TxDecapsulationKey, SharedSecret, TxSeismicElements, TxSeismicMetadata)
     {
-        let network_keypair = TxIoKeypair::well_known();
+        let network_keypair = TxIoKeypair::well_known().unwrap();
         let (encapsulated_key, shared_secret) =
             TxSeismicElements::encapsulate(network_keypair.public_key()).unwrap();
         let elements = TxSeismicElements {

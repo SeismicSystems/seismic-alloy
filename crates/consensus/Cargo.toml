@@ -61,6 +61,7 @@ thiserror.workspace = true
 
 
 [dev-dependencies]
+seismic-crypto = { workspace = true, features = ["dev-keys"] }
 rand.workspace = true
 bincode.workspace = true
 serde_json.workspace = true
