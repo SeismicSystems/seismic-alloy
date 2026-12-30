@@ -71,9 +71,8 @@ fn assert_not_ml_kem_enabled(err: TransportError) {
 
 #[test]
 fn only_an_ml_kem_tee_pubkey_makes_calldata_encryption_available() {
-    assert!(
-        CalldataEncryption::for_tee_pubkey(TxIoKeypair::well_known().public_key()).is_available()
-    );
+    assert!(CalldataEncryption::for_tee_pubkey(TxIoKeypair::well_known().unwrap().public_key())
+        .is_available());
 
     let secp256k1 = CalldataEncryption::for_tee_pubkey(&SECP256K1_TEE_PUBKEY);
     assert!(!secp256k1.is_available());
@@ -111,7 +110,7 @@ async fn shielded_requests_fail_without_an_ml_kem_tee_pubkey() {
 
 #[tokio::test]
 async fn shielded_request_is_encrypted_with_an_ml_kem_tee_pubkey() {
-    let tee = TxIoKeypair::well_known();
+    let tee = TxIoKeypair::well_known().unwrap();
     let provider = fill_provider(tee.public_key());
     let SendableTx::Envelope(envelope) = provider.fill(shielded_request()).await.unwrap() else {
         panic!("expected a signed envelope")
@@ -125,7 +124,7 @@ async fn shielded_request_is_encrypted_with_an_ml_kem_tee_pubkey() {
 
 #[tokio::test]
 async fn a_previous_encapsulation_does_not_mark_new_plaintext_as_encrypted() {
-    let tee = TxIoKeypair::well_known();
+    let tee = TxIoKeypair::well_known().unwrap();
     let provider = fill_provider(tee.public_key());
     let SendableTx::Envelope(envelope) = provider.fill(shielded_request()).await.unwrap() else {
         panic!("expected a signed envelope")

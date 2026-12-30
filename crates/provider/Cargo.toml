@@ -39,6 +39,7 @@ thiserror.workspace = true
 
 
 [dev-dependencies]
+seismic-crypto = { workspace = true, features = ["dev-keys"] }
 tokio.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-signer-local = { workspace = true, features = ["mnemonic"] }
