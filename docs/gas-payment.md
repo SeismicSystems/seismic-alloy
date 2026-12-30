@@ -14,11 +14,12 @@ The unsigned fields, in order, are:
 
 ```text
 [chainId, nonce, gasPrice, gasLimit, gasPayment, to, value,
- encryptionPubkey, encryptionNonce, messageVersion, recentBlockHash,
+ encapsulatedKey, encryptionNonce, messageVersion, recentBlockHash,
  expiresAtBlock, signedRead, input, authorizationList]
 ```
 
-The signed form appends the existing signature fields. `gasPayment` is one nested
+The signed form appends either the ECDSA fields `yParity, r, s` or one ML-DSA-65 list
+`[0x01, publicKey, signature]`. `gasPayment` is one nested
 RLP list `[kind, token]` with canonical integer and byte-string encoding:
 
 | Choice | kind | token bytes | Example RLP |

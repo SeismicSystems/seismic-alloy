@@ -30,12 +30,14 @@ impl core::fmt::Debug for SignedEstimate {
     }
 }
 
-/// Whether a plain (non-seismic) request needs an empty access list to promote it from
-/// Legacy (`0x00`) to EIP-2930 (`0x01`).
+/// Whether a plain (non-seismic) request needs an empty access list so that
+/// [`alloy_rpc_types_eth::TransactionRequest`] builds it as EIP-2930 (`0x01`) rather than
+/// Legacy (`0x00`).
 ///
-/// Post-quantum (ML-DSA-65) signers cannot sign Legacy transactions, so a plain request
-/// with no EIP-1559 fee fields or explicit type is promoted to EIP-2930. Classical ECDSA
-/// signers support Legacy transactions natively and are left untouched.
+/// Upstream `TransactionRequest::preferred_type` ignores `transaction_type` and only selects
+/// EIP-2930 when `access_list` is present. This applies both when a caller explicitly sets
+/// `transaction_type = Some(1)` without an `access_list` and when a post-quantum (ML-DSA-65)
+/// signer sends an untyped legacy-priced request (since PQ signers cannot sign Legacy txs).
 pub(super) fn needs_access_list<N: SeismicNetwork>(
     wallet: Option<&SeismicWallet<N>>,
     tx: &N::TransactionRequest,
@@ -47,16 +49,18 @@ where
     let Some(wallet) = wallet else {
         return false;
     };
-    let sender = tx.from().unwrap_or_else(|| wallet.default_signer_address());
-    if !wallet.is_pq_signer(sender) {
+    let request: &SeismicTransactionRequest = tx.as_ref();
+    if request.is_seismic() || request.inner.access_list.is_some() {
         return false;
     }
-    let request: &SeismicTransactionRequest = tx.as_ref();
-    !request.is_seismic() &&
+    if request.inner.transaction_type == Some(1) {
+        return true;
+    }
+    let sender = tx.from().unwrap_or_else(|| wallet.default_signer_address());
+    wallet.is_pq_signer(sender) &&
         request.inner.transaction_type.is_none() &&
         request.inner.max_fee_per_gas.is_none() &&
         request.inner.max_priority_fee_per_gas.is_none() &&
-        request.inner.access_list.is_none() &&
         request.inner.authorization_list.is_none() &&
         request.inner.blob_versioned_hashes.is_none()
 }
@@ -104,14 +108,12 @@ where
     // Set temporary gas fields so the tx is complete enough to sign
     tx_for_estimate.set_gas_limit(block_gas_limit);
 
-    let encryption = encryption.ok_or_else(|| {
-        TransportErrorKind::custom_str("Encryption keys required for signed gas estimation")
-    })?;
     let request: &SeismicTransactionRequest = tx_for_estimate.as_ref();
-    if !encryption.is_available() && !request.is_seismic() {
-        // A node that predates ML-KEM-768 calldata encryption cannot open a twin. A
-        // transparent write has nothing to encrypt: it is signed as it will be sent, so
-        // the node authenticates the sender and estimates the very transaction.
+    if !encryption.is_some_and(CalldataEncryption::is_available) && !request.is_seismic() {
+        // Without usable ML-KEM-768 calldata encryption (none configured, or a node that
+        // predates it) there is no twin. A transparent write has nothing to encrypt: it is
+        // signed as it will be sent, so the node authenticates the sender and estimates the
+        // very transaction.
         match &*fees {
             GasFillable::Legacy { gas_price, .. } => tx_for_estimate.set_gas_price(*gas_price),
             GasFillable::Eip1559 { estimate, .. } => {
@@ -127,6 +129,9 @@ where
         }
         return Ok(());
     }
+    let encryption = encryption.ok_or_else(|| {
+        TransportErrorKind::custom_str("Encryption keys required for signed gas estimation")
+    })?;
     tx_for_estimate.set_gas_price(gas_price);
 
     // Nodes require a signed simulation to declare `signed_read = true`, and that flag
