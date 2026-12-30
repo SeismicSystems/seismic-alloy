@@ -70,11 +70,14 @@ impl PqSignature {
     }
 
     /// Signs `prehash` with `signing_key`.
-    pub fn sign(signing_key: &MlDsa65SigningKey, prehash: &B256) -> Self {
-        Self {
+    pub fn sign(
+        signing_key: &MlDsa65SigningKey,
+        prehash: &B256,
+    ) -> Result<Self, seismic_crypto::CryptoError> {
+        Ok(Self {
             public_key: MlDsa65::public_key(signing_key).into(),
-            signature: MlDsa65::sign(signing_key, prehash.as_slice()).into(),
-        }
+            signature: MlDsa65::sign(signing_key, prehash.as_slice())?.into(),
+        })
     }
 
     /// The encoded public key.
@@ -222,8 +225,11 @@ impl SeismicSignature {
     }
 
     /// Signs `prehash` with an ML-DSA-65 `signing_key`.
-    pub fn ml_dsa65_sign(signing_key: &MlDsa65SigningKey, prehash: &B256) -> Self {
-        Self::MlDsa65(PqSignature::sign(signing_key, prehash))
+    pub fn ml_dsa65_sign(
+        signing_key: &MlDsa65SigningKey,
+        prehash: &B256,
+    ) -> Result<Self, seismic_crypto::CryptoError> {
+        PqSignature::sign(signing_key, prehash).map(Self::MlDsa65)
     }
 
     /// Additional intrinsic gas charged for this signature scheme (`0` for ECDSA,
