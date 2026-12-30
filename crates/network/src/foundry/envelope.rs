@@ -393,9 +393,10 @@ mod tests {
         };
         let signature = if use_pq {
             SeismicSignature::ml_dsa65_sign(
-                &TxSignatureScheme::signing_key_from_seed(&[1; 32]),
+                &TxSignatureScheme::signing_key_from_seed(&[1; 32]).unwrap(),
                 &B256::ZERO,
             )
+            .unwrap()
         } else {
             SeismicSignature::Ecdsa(Signature::new(U256::from(1u64), U256::from(1u64), false))
         };

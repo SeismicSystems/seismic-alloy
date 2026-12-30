@@ -6,7 +6,7 @@ use alloy_primitives::{keccak256, Address, Signature, U256};
 use seismic_crypto::pq::{SignatureScheme, TxSignatureScheme, TxSigningKey};
 
 fn pq_signing_key() -> TxSigningKey {
-    TxSignatureScheme::signing_key_from_seed(&[7u8; 32])
+    TxSignatureScheme::signing_key_from_seed(&[7u8; 32]).unwrap()
 }
 
 fn pq_address() -> Address {
@@ -14,7 +14,7 @@ fn pq_address() -> Address {
 }
 
 fn pq_sign(tx: &impl SignableTransaction<SeismicSignature>) -> SeismicSignature {
-    SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &tx.signature_hash())
+    SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &tx.signature_hash()).unwrap()
 }
 
 fn sample_seismic() -> TxSeismic {
@@ -298,7 +298,7 @@ fn untagged_legacy_json_still_deserializes() {
 #[cfg(feature = "serde")]
 #[test]
 fn into_eth_compat_preserves_hash_and_redacts_pq_signature_only() {
-    let sk = TxSignatureScheme::signing_key_from_seed(&[9u8; 32]);
+    let sk = TxSignatureScheme::signing_key_from_seed(&[9u8; 32]).unwrap();
     let tx = TxEip1559 {
         chain_id: 5124,
         nonce: 1,
@@ -310,7 +310,7 @@ fn into_eth_compat_preserves_hash_and_redacts_pq_signature_only() {
         ..Default::default()
     };
     let prehash = SignableTransaction::<SeismicSignature>::signature_hash(&tx);
-    let pq_sig = SeismicSignature::ml_dsa65_sign(&sk, &prehash);
+    let pq_sig = SeismicSignature::ml_dsa65_sign(&sk, &prehash).unwrap();
     let full_env: SeismicTxEnvelope =
         SignableTransaction::<SeismicSignature>::into_signed(tx.clone(), pq_sig).into();
     let original_hash = full_env.tx_hash();

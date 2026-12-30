@@ -95,7 +95,7 @@ impl SigningMethod {
             .unwrap();
         match self {
             Self::Ecdsa => SeismicWallet::from_ecdsa_signer(key),
-            Self::MlDsa65 => SeismicWallet::from(PqSigner::from_seed(&key.to_bytes().0)),
+            Self::MlDsa65 => SeismicWallet::from(PqSigner::from_seed(&key.to_bytes().0).unwrap()),
         }
     }
 
