@@ -1,15 +1,36 @@
 //! EIP-712 typed data decoding
+use crate::SeismicSignature;
 use alloy_dyn_abi::TypedData;
-use alloy_primitives::Signature;
 
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
-/// An EIP-712 typed data request with a signature
+/// An EIP-712 typed data request with a signature (ECDSA or ML-DSA-65).
 #[derive(Debug, Clone)]
 pub struct TypedDataRequest {
     /// The EIP-712 typed data
     pub data: TypedData,
-    /// The signature
-    pub signature: Signature,
+    /// The signature (ECDSA or ML-DSA-65)
+    pub signature: SeismicSignature,
+}
+
+#[cfg(feature = "serde")]
+impl TypedDataRequest {
+    /// Reconstruct a signed Seismic transaction from the canonical typed request.
+    pub fn decode_tx(&self) -> Eip712Result<crate::SeismicSigned<crate::TxSeismic>> {
+        use alloy_consensus::SignableTransaction;
+        if !self.signature.has_valid_lengths() {
+            return Err(Eip712Error::DecodeError("Invalid signature width".into()));
+        }
+        let tx = crate::TxSeismic::eip712_decode(&self.data)?;
+        if !tx.is_eip712() {
+            return Err(Eip712Error::InvalidType);
+        }
+        if self.signature.is_pq() && !tx.authorization_list.is_empty() {
+            return Err(Eip712Error::DecodeError(
+                "Post-quantum seismic transaction cannot carry an authorization list".into(),
+            ));
+        }
+        Ok(SignableTransaction::<SeismicSignature>::into_signed(tx, self.signature.clone()))
+    }
 }
 
 /// [EIP-712] decoding errors.

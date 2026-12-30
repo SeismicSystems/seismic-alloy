@@ -1,14 +1,11 @@
 //! Seismic Foundry transaction request, meant to behave like WithOtherFields<TransactionRequest>
-use alloy_consensus::{
-    EthereumTypedTransaction, Transaction as TransactionTrait, TxEnvelope, Typed2718,
-};
+use alloy_consensus::{EthereumTypedTransaction, Transaction as TransactionTrait, Typed2718};
 use alloy_eip7702::SignedAuthorization;
 use alloy_network::{BuildResult, NetworkWallet, TransactionBuilder, TransactionBuilderError};
 use alloy_network_primitives::TransactionResponse;
 use alloy_primitives::{Address, Bytes, ChainId, TxKind, B256, U256};
 use alloy_rpc_types_eth::{AccessList, Transaction};
 use alloy_serde::WithOtherFields;
-use alloy_signer::Either;
 use derive_more::From;
 use seismic_alloy_consensus::SeismicTxEnvelope;
 use seismic_alloy_rpc_types::SeismicTransactionRequest;
@@ -39,30 +36,13 @@ impl SeismicFoundryRpcTransaction {
         self.0.into_inner()
     }
 
-    /// Attempts to convert the [`AnyRpcTransaction`] into `Either::Right` if this is an unknown
-    /// variant.
-    ///
-    /// Returns `Either::Left` with the ethereum `TxEnvelope` if this is the
-    /// [`AnyTxEnvelope::Ethereum`] variant and [`Either::Right`] with the converted variant.
-    pub fn try_into_either<T>(self) -> Result<Either<TxEnvelope, T>, T::Error>
-    where
-        T: TryFrom<Self>,
-    {
-        if self.0.inner.inner.inner().is_ethereum() {
-            let inn = self.0.inner.inner.into_inner();
-            Ok(Either::Left(inn.try_into_envelope().unwrap()))
-        } else {
-            T::try_from(self).map(Either::Right)
-        }
-    }
-
     /// Creates a [`SeismicTransactionRequest`] with the provided tx, sender & seismic_elements
     pub fn to_tx_request(self) -> SeismicTransactionRequest {
         let rec_tx = self.0.inner.inner;
         let (tx, from) = rec_tx.into_parts();
         let mut tx_req = SeismicTransactionRequest::from_transaction(tx.clone()).from(from);
-        if let SeismicFoundryTxEnvelope::Seismic(s) = tx {
-            let (p, _, _) = s.into_parts();
+        if let SeismicFoundryTxEnvelope::Seismic(SeismicTxEnvelope::Seismic(s)) = tx {
+            let p = s.strip_signature();
             tx_req.set_seismic_elements(p.seismic_elements);
             tx_req.gas_payment = p.gas_payment;
         }
@@ -196,7 +176,6 @@ impl From<SeismicFoundryTypedTransaction> for SeismicFoundryTransactionRequest {
 impl From<SeismicFoundryTxEnvelope> for SeismicFoundryTransactionRequest {
     fn from(value: SeismicFoundryTxEnvelope) -> Self {
         match value {
-            SeismicFoundryTxEnvelope::Ethereum(tx) => WithOtherFields::new(tx.into()),
             // Required by alloy Network trait bounds; Unknown variants should be
             // filtered before reaching this conversion.
             SeismicFoundryTxEnvelope::Unknown(ref tx) => unreachable!(
