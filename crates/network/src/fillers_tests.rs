@@ -402,7 +402,7 @@ async fn explicit_eip2930_requests_populate_access_list_for_pq_and_ecdsa() {
     let legacy_fees = || GasFillable::Legacy { gas_limit: 120_000, gas_price: 1 };
 
     for wallet in [
-        SeismicWallet::<SeismicReth>::new(PqSigner::from_seed(&[7; 32])),
+        SeismicWallet::<SeismicReth>::new(PqSigner::from_seed(&[7; 32]).unwrap()),
         SeismicWallet::<SeismicReth>::new(EcdsaSigner::new(pk)),
     ] {
         let mut request =
