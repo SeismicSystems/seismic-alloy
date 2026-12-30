@@ -78,36 +78,31 @@ impl TryFrom<SeismicFoundryTxEnvelope> for AnyTxEnvelope {
 
 impl Typed2718 for SeismicFoundryTxEnvelope {
     fn ty(&self) -> u8 {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.ty()
-        } else {
-            // SAFETY: Seismic variant handled above; Unknown always succeeds
-            self.to_any_tx_envelope().expect("non-Seismic variant").ty()
+        match self {
+            Self::Seismic(tx) => tx.ty(),
+            Self::Unknown(tx) => tx.ty(),
         }
     }
 }
 
 impl Encodable2718 for SeismicFoundryTxEnvelope {
     fn encode_2718(&self, out: &mut dyn alloy_primitives::bytes::BufMut) {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.encode_2718(out);
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").encode_2718(out);
+        match self {
+            Self::Seismic(tx) => tx.encode_2718(out),
+            Self::Unknown(tx) => AnyTxEnvelope::Unknown(tx.clone()).encode_2718(out),
         }
     }
     fn encode_2718_len(&self) -> usize {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.encode_2718_len()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").encode_2718_len()
+        match self {
+            Self::Seismic(tx) => tx.encode_2718_len(),
+            Self::Unknown(tx) => AnyTxEnvelope::Unknown(tx.clone()).encode_2718_len(),
         }
     }
 
     fn trie_hash(&self) -> alloy_primitives::B256 {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.trie_hash()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").trie_hash()
+        match self {
+            Self::Seismic(tx) => tx.trie_hash(),
+            Self::Unknown(tx) => AnyTxEnvelope::Unknown(tx.clone()).trie_hash(),
         }
     }
 }
@@ -129,123 +124,108 @@ impl Decodable2718 for SeismicFoundryTxEnvelope {
 
 impl TransactionTrait for SeismicFoundryTxEnvelope {
     fn chain_id(&self) -> Option<ChainId> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.chain_id()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").chain_id()
+        match self {
+            Self::Seismic(tx) => tx.chain_id(),
+            Self::Unknown(tx) => tx.chain_id(),
         }
     }
 
     fn nonce(&self) -> u64 {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.nonce()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").nonce()
+        match self {
+            Self::Seismic(tx) => tx.nonce(),
+            Self::Unknown(tx) => tx.nonce(),
         }
     }
 
     fn gas_limit(&self) -> u64 {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.gas_limit()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").gas_limit()
+        match self {
+            Self::Seismic(tx) => tx.gas_limit(),
+            Self::Unknown(tx) => tx.gas_limit(),
         }
     }
 
     /// Get `gas_price`.
     fn gas_price(&self) -> Option<u128> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.gas_price()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").gas_price()
+        match self {
+            Self::Seismic(tx) => tx.gas_price(),
+            Self::Unknown(tx) => tx.gas_price(),
         }
     }
 
     fn max_fee_per_gas(&self) -> u128 {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.max_fee_per_gas()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").max_fee_per_gas()
+        match self {
+            Self::Seismic(tx) => tx.max_fee_per_gas(),
+            Self::Unknown(tx) => tx.max_fee_per_gas(),
         }
     }
 
     fn max_priority_fee_per_gas(&self) -> Option<u128> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.max_priority_fee_per_gas()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").max_priority_fee_per_gas()
+        match self {
+            Self::Seismic(tx) => tx.max_priority_fee_per_gas(),
+            Self::Unknown(tx) => tx.max_priority_fee_per_gas(),
         }
     }
 
     fn max_fee_per_blob_gas(&self) -> Option<u128> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.max_fee_per_blob_gas()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").max_fee_per_blob_gas()
+        match self {
+            Self::Seismic(tx) => tx.max_fee_per_blob_gas(),
+            Self::Unknown(tx) => tx.max_fee_per_blob_gas(),
         }
     }
 
     fn priority_fee_or_price(&self) -> u128 {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.priority_fee_or_price()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").priority_fee_or_price()
+        match self {
+            Self::Seismic(tx) => tx.priority_fee_or_price(),
+            Self::Unknown(tx) => tx.priority_fee_or_price(),
         }
     }
 
     fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.effective_gas_price(base_fee)
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").effective_gas_price(base_fee)
+        match self {
+            Self::Seismic(tx) => tx.effective_gas_price(base_fee),
+            Self::Unknown(tx) => tx.effective_gas_price(base_fee),
         }
     }
 
     fn effective_tip_per_gas(&self, base_fee: u64) -> Option<u128> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.effective_tip_per_gas(base_fee)
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").effective_tip_per_gas(base_fee)
+        match self {
+            Self::Seismic(tx) => tx.effective_tip_per_gas(base_fee),
+            Self::Unknown(tx) => tx.effective_tip_per_gas(base_fee),
         }
     }
 
     fn is_dynamic_fee(&self) -> bool {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.is_dynamic_fee()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").is_dynamic_fee()
+        match self {
+            Self::Seismic(tx) => tx.is_dynamic_fee(),
+            Self::Unknown(tx) => tx.is_dynamic_fee(),
         }
     }
 
     fn kind(&self) -> TxKind {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.kind()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").kind()
+        match self {
+            Self::Seismic(tx) => tx.kind(),
+            Self::Unknown(tx) => tx.kind(),
         }
     }
 
     fn is_create(&self) -> bool {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.is_create()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").is_create()
+        match self {
+            Self::Seismic(tx) => tx.is_create(),
+            Self::Unknown(tx) => tx.is_create(),
         }
     }
 
     fn to(&self) -> Option<Address> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.to()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").to()
+        match self {
+            Self::Seismic(tx) => tx.to(),
+            Self::Unknown(tx) => tx.to(),
         }
     }
 
     fn value(&self) -> U256 {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.value()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").value()
+        match self {
+            Self::Seismic(tx) => tx.value(),
+            Self::Unknown(tx) => tx.value(),
         }
     }
 
@@ -278,19 +258,17 @@ impl TransactionTrait for SeismicFoundryTxEnvelope {
     }
 
     fn blob_count(&self) -> Option<u64> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.blob_count()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").blob_count()
+        match self {
+            Self::Seismic(tx) => tx.blob_count(),
+            Self::Unknown(tx) => tx.blob_count(),
         }
     }
 
     #[inline]
     fn blob_gas_used(&self) -> Option<u64> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.blob_gas_used()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").blob_gas_used()
+        match self {
+            Self::Seismic(tx) => tx.blob_gas_used(),
+            Self::Unknown(tx) => tx.blob_gas_used(),
         }
     }
 
@@ -302,10 +280,9 @@ impl TransactionTrait for SeismicFoundryTxEnvelope {
     }
 
     fn authorization_count(&self) -> Option<u64> {
-        if let SeismicFoundryTxEnvelope::Seismic(tx) = self {
-            tx.authorization_count()
-        } else {
-            self.to_any_tx_envelope().expect("non-Seismic variant").authorization_count()
+        match self {
+            Self::Seismic(tx) => tx.authorization_count(),
+            Self::Unknown(tx) => tx.authorization_count(),
         }
     }
 }

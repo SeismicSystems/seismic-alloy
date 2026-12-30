@@ -352,7 +352,9 @@ impl TxSeismicElements {
             ));
         }
 
-        let (&version, rest) = ciphertext.split_first().expect("checked length above");
+        let (&version, rest) = ciphertext
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("empty signed-read response"))?;
         if version != RESPONSE_FORMAT_VERSION {
             return Err(anyhow::anyhow!(
                 "unsupported signed-read response format {version}, expected \

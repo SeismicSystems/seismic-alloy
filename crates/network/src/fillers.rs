@@ -457,9 +457,9 @@ where
 
         // Fetch block info only if we need recent_block_hash or expires_at_block
         let (recent_block_hash, latest_block) =
-            if user_recent_block_hash.is_some() && user_expires_at.is_some() {
+            if let (Some(hash), Some(_)) = (user_recent_block_hash, user_expires_at) {
                 // User provided both — skip the RPC call entirely
-                (user_recent_block_hash.unwrap(), 0)
+                (hash, 0)
             } else {
                 let block = provider
                     .get_block_by_number(BlockNumberOrTag::Latest)
