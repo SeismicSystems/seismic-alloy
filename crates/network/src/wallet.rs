@@ -76,8 +76,8 @@ where
     }
 
     /// Create a new wallet backed by a post-quantum [`PqSigner`] derived from `seed`.
-    pub fn from_pq_seed(seed: &[u8; 32]) -> Self {
-        Self::new(PqSigner::from_seed(seed))
+    pub fn from_pq_seed(seed: &[u8; 32]) -> Result<Self, seismic_crypto::CryptoError> {
+        PqSigner::from_seed(seed).map(Self::new)
     }
 
     /// Create a new wallet backed by a classical ECDSA signer (e.g.

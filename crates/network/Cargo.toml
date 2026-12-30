@@ -57,3 +57,6 @@ serde = [
 	"seismic-alloy-consensus/serde",
 	"seismic-alloy-rpc-types/serde"
 ]
+
+[dev-dependencies]
+seismic-crypto = { workspace = true, features = ["dev-keys"] }

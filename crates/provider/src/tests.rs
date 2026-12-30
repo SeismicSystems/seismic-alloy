@@ -99,7 +99,7 @@ impl SigningMethod {
         let key = self.dev_key(index);
         match self {
             Self::Ecdsa => SeismicWallet::from_ecdsa_signer(key),
-            Self::MlDsa65 => SeismicWallet::from(PqSigner::from_seed(&key.to_bytes().0)),
+            Self::MlDsa65 => SeismicWallet::from(PqSigner::from_seed(&key.to_bytes().0).unwrap()),
         }
     }
 
@@ -189,7 +189,10 @@ async fn test_get_tee_pubkey(signing: SigningMethod) {
         .unwrap();
 
     let tee_pubkey = provider.get_tee_pubkey().await.unwrap();
-    assert_eq!(tee_pubkey.as_ref(), seismic_crypto::pq::TxIoKeypair::well_known().public_key());
+    assert_eq!(
+        tee_pubkey.as_ref(),
+        seismic_crypto::pq::TxIoKeypair::well_known().unwrap().public_key()
+    );
 }
 
 async fn test_send_transaction_with_empty_input(signing: SigningMethod) {
@@ -530,7 +533,7 @@ async fn test_estimate_twin_encrypts_under_the_provider_pubkey(signing: SigningM
     tx.inner.input = Bytes::new().into();
     tx.inner.gas_price = Some(1_000_000_000);
 
-    let tee = seismic_crypto::pq::TxIoKeypair::well_known();
+    let tee = seismic_crypto::pq::TxIoKeypair::well_known().unwrap();
     let elements_filler = SeismicElementsFiller::with_tee_pubkey(tee.public_key());
     let gas_filler = SeismicGasFiller::<SeismicFoundry>::new(anvil.endpoint_url(), wallet)
         .with_encryption(elements_filler.encryption().clone());
@@ -1392,7 +1395,7 @@ async fn test_private_storage_enforcement(signing: SigningMethod) {
 #[ignore = "requires a local PQ reth dev node"]
 async fn pq_reth_authenticated_estimate_and_empty_read() {
     let endpoint = std::env::var("SEISMIC_TEST_RPC_URL").unwrap();
-    let signer = PqSigner::from_seed(&SigningMethod::MlDsa65.dev_key(9).to_bytes().0);
+    let signer = PqSigner::from_seed(&SigningMethod::MlDsa65.dev_key(9).to_bytes().0).unwrap();
     let sender = signer.address();
     let url: reqwest::Url = endpoint.parse().unwrap();
     let builder = crate::SeismicProviderBuilder::new().wallet(SeismicWallet::new(signer));
