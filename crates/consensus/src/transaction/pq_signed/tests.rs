@@ -14,7 +14,7 @@ use alloy_primitives::hex;
 use k256::ecdsa::SigningKey;
 
 fn pq_signing_key() -> MlDsa65SigningKey {
-    MlDsa65::signing_key_from_seed(&[1u8; 32])
+    MlDsa65::signing_key_from_seed(&[1u8; 32]).unwrap()
 }
 
 fn ecdsa_signing_key() -> SigningKey {
@@ -51,7 +51,7 @@ fn sample_seismic() -> TxSeismic {
 fn ml_dsa65_encode_decode_recover_roundtrip() {
     let tx = sample_eip1559();
     let prehash = SignableTransaction::<SeismicSignature>::signature_hash(&tx);
-    let sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash);
+    let sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash).unwrap();
     assert!(sig.is_pq());
     assert!(!sig.is_ecdsa());
     assert_eq!(sig.intrinsic_gas(), ML_DSA_65_SIGNATURE_GAS);
@@ -215,7 +215,7 @@ fn eip4844_with_sidecar_ecdsa_hash_excludes_sidecar() {
 fn recover_signer_rejects_pq_on_unsupported_type_or_auth_list() {
     fn pq_signed<T: SignableTransaction<SeismicSignature>>(tx: T) -> SeismicSigned<T> {
         let prehash = SignableTransaction::<SeismicSignature>::signature_hash(&tx);
-        tx.into_signed(SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash))
+        tx.into_signed(SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash).unwrap())
     }
     fn assert_rejected<T: SeismicSignable>(signed: &SeismicSigned<T>) {
         assert!(signed.recover_signer().is_err());
@@ -273,7 +273,8 @@ fn rlp_decode_rejects_unknown_scheme_id() {
     let pq = PqSignature::sign(
         &pq_signing_key(),
         &SignableTransaction::<SeismicSignature>::signature_hash(&tx),
-    );
+    )
+    .unwrap();
     let inner_len = 0x02u8.length() + pq.rlp_len();
     let tail_len = Header { list: true, payload_length: inner_len }.length_with_payload();
     let mut buf = Vec::new();
@@ -289,7 +290,7 @@ fn rlp_decode_rejects_unknown_scheme_id() {
 
 #[test]
 fn rlp_decode_rejects_pq_on_legacy_4844_7702() {
-    let pq = PqSignature::sign(&pq_signing_key(), &B256::ZERO);
+    let pq = PqSignature::sign(&pq_signing_key(), &B256::ZERO).unwrap();
     let sig = SeismicSignature::MlDsa65(pq);
     let mut sig_buf = Vec::new();
     sig.rlp_encode_typed(&mut sig_buf);
@@ -319,7 +320,7 @@ fn rlp_decode_rejects_non_empty_auth_list_on_pq_seismic() {
     tx.authorization_list.push(signed_auth);
 
     let prehash = SignableTransaction::<SeismicSignature>::signature_hash(&tx);
-    let pq_sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash);
+    let pq_sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash).unwrap();
     let mut buf = Vec::new();
     seismic_eip2718_encode(&tx, &pq_sig, &mut buf);
     assert!(SeismicSigned::<TxSeismic>::rlp_decode(&mut &buf[1..]).is_err());
@@ -337,7 +338,7 @@ fn rlp_decode_rejects_non_empty_auth_list_on_pq_seismic() {
 fn rlp_decode_rejects_wrong_lengths_trailing_and_truncated_bytes() {
     let tx = sample_eip2930();
     let prehash = SignableTransaction::<SeismicSignature>::signature_hash(&tx);
-    let pq = PqSignature::sign(&pq_signing_key(), &prehash);
+    let pq = PqSignature::sign(&pq_signing_key(), &prehash).unwrap();
 
     let encode_raw = |pq_sig: &PqSignature| {
         let sig = SeismicSignature::MlDsa65(pq_sig.clone());
@@ -381,14 +382,14 @@ fn rlp_decode_rejects_wrong_lengths_trailing_and_truncated_bytes() {
 fn pq_verification_fails_on_wrong_tx_or_swapped_key() {
     let tx = sample_eip1559();
     let prehash = SignableTransaction::<SeismicSignature>::signature_hash(&tx);
-    let sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash);
+    let sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &prehash).unwrap();
 
     let other = TxEip1559 { nonce: 99, ..tx.clone() };
     assert!(SignableTransaction::<SeismicSignature>::into_signed(other, sig.clone())
         .recover_signer()
         .is_err());
 
-    let other_key = MlDsa65::signing_key_from_seed(&[2u8; 32]);
+    let other_key = MlDsa65::signing_key_from_seed(&[2u8; 32]).unwrap();
     let forged = SeismicSignature::MlDsa65(PqSignature::new(
         MlDsa65::public_key(&other_key).into(),
         sig.as_ml_dsa65().unwrap().signature().clone(),
@@ -400,7 +401,7 @@ fn pq_verification_fails_on_wrong_tx_or_swapped_key() {
 
 #[test]
 fn supports_signature_enforces_admissibility_rules() {
-    let pq_sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &B256::ZERO);
+    let pq_sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &B256::ZERO).unwrap();
     let ecdsa_sig = SeismicSignature::Ecdsa(ecdsa_sign(&B256::ZERO));
 
     // Seismic tx without auth list: supports both ECDSA and ML-DSA-65
@@ -444,7 +445,7 @@ fn serde_json_roundtrip_and_scheme_validation() {
 
     // ML-DSA-65 JSON emits Ethereum-compat zero sentinels + signatureScheme, pqPublicKey,
     // pqSignature (and no bare `signature` key, which ethers v6 would parse as ECDSA)
-    let pq_sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &B256::ZERO);
+    let pq_sig = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &B256::ZERO).unwrap();
     let pq_json = serde_json::to_value(&pq_sig).unwrap();
     assert_eq!(pq_json["r"], "0x0");
     assert_eq!(pq_json["s"], "0x0");
@@ -530,7 +531,7 @@ fn serde_json_roundtrip_and_scheme_validation() {
     // Non-human-readable (bincode) roundtrip for both variants
     let ecdsa_bin = bincode::serialize(&ecdsa_sig).unwrap();
     assert_eq!(bincode::deserialize::<SeismicSignature>(&ecdsa_bin).unwrap(), ecdsa_sig);
-    let pq_sig_bin = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &B256::ZERO);
+    let pq_sig_bin = SeismicSignature::ml_dsa65_sign(&pq_signing_key(), &B256::ZERO).unwrap();
     let pq_bin = bincode::serialize(&pq_sig_bin).unwrap();
     assert_eq!(bincode::deserialize::<SeismicSignature>(&pq_bin).unwrap(), pq_sig_bin);
     for field in ["pqPublicKey", "pqSignature"] {
